@@ -69,6 +69,9 @@ class ChildProcess {
 
   [[nodiscard]] bool started() const noexcept { return started_; }
 
+  // True until the process has ended.
+  [[nodiscard]] bool running() const;
+
   // Terminates the process without giving it a chance to clean up, which is
   // what a crash looks like from the outside.
   void terminate();
@@ -90,6 +93,11 @@ class ChildProcess {
 // bound is on the helper's readiness signal, never on a test's completion.
 [[nodiscard]] bool wait_for_file(const std::filesystem::path& path, int milliseconds);
 
+// Waits until `path` can be read and is not empty, for as long as `child`, which
+// writes it, is running. A slow machine makes the wait longer and never false;
+// false means that the child ended without the file.
+[[nodiscard]] bool wait_for_file(const std::filesystem::path& path, const ChildProcess& child);
+
 // Absolute path of a helper executable built alongside the tests.
 [[nodiscard]] std::filesystem::path helper_executable(std::string_view name);
 
@@ -97,7 +105,7 @@ class ChildProcess {
 // fixed, printed by the test and part of the reproduction instructions.
 class Random {
  public:
-  explicit Random(std::uint64_t seed) noexcept : state_(seed == 0 ? 0x9E3779B97F4A7C15ull : seed) {}
+  explicit Random(std::uint64_t seed) noexcept : state_(seed == 0 ? 0x9E3779B97F4A7C15ull : seed), seed_(seed) {}
 
   [[nodiscard]] std::uint64_t next_u64() noexcept {
     state_ ^= state_ << 13;

@@ -124,8 +124,19 @@ set(RR_SOURCES
   src/text.cpp
   src/version.cpp)
 
+if(WIN32 AND BUILD_SHARED_LIBS)
+  # Windows looks for a DLL next to the program that uses it, so the programs and
+  # the library share one directory in this configuration.
+  set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/bin)
+endif()
+
 add_library(rack_registry ${RR_SOURCES} ${RR_PUBLIC_HEADERS})
 add_library(RackRegistry::rack_registry ALIAS rack_registry)
+
+# The registry and the store lock and wait; where the standard library leaves
+# that to a separate thread library, every consumer has to link it as well.
+find_package(Threads REQUIRED)
+target_link_libraries(rack_registry PUBLIC Threads::Threads)
 
 target_include_directories(rack_registry
   PUBLIC
@@ -136,6 +147,7 @@ set_target_properties(rack_registry PROPERTIES
   VERSION ${PROJECT_VERSION}
   SOVERSION ${PROJECT_VERSION_MAJOR}
   POSITION_INDEPENDENT_CODE ON
+  WINDOWS_EXPORT_ALL_SYMBOLS ON
   CXX_STANDARD 20
   CXX_STANDARD_REQUIRED ON)
 

@@ -307,12 +307,17 @@ std::string describe(const RackError& error) {
       out.append("related=");
       out.append(detail.related);
     }
-    if (detail.expected != 0) {
+    // Counters and states start at 0, so 0 is a value of its own as soon as the
+    // other side of the comparison is there. Outside the authority codes an
+    // error may carry the actual value alone.
+    const bool compared = detail.expected != 0 ||
+                          (detail.actual != 0 && category_of(error.code) == ErrorCategory::Authority);
+    if (compared) {
       separate();
       out.append("expected=");
       out.append(std::to_string(detail.expected));
     }
-    if (detail.actual != 0) {
+    if (compared || detail.actual != 0) {
       separate();
       out.append("actual=");
       out.append(std::to_string(detail.actual));

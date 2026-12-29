@@ -5,6 +5,7 @@
 
 #include "test_support.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <fstream>
@@ -15,6 +16,7 @@
 #if defined(_WIN32)
 #include <windows.h>
 #else
+#include <cerrno>
 #include <csignal>
 #include <fcntl.h>
 #include <sys/wait.h>
@@ -26,22 +28,32 @@ namespace {
 
 #if defined(_WIN32)
 
-std::wstring widen(const std::string& text) {
-  std::wstring out;
-  out.reserve(text.size());
-  for (const char c : text) {
-    out.push_back(static_cast<wchar_t>(static_cast<unsigned char>(c)));
+// Quotes one argument by the rules the runtime of the child reads it with:
+// backslashes count only before a quotation mark.
+void append_quoted(std::wstring& command, const std::wstring& argument) {
+  command.push_back(L'"');
+  std::size_t backslashes = 0;
+  for (const wchar_t c : argument) {
+    if (c == L'\\') {
+      ++backslashes;
+      continue;
+    }
+    command.append(c == L'"' ? 2 * backslashes + 1 : backslashes, L'\\');
+    backslashes = 0;
+    command.push_back(c);
   }
-  return out;
+  command.append(2 * backslashes, L'\\');
+  command.push_back(L'"');
 }
 
 std::wstring command_line_for(const std::filesystem::path& executable,
                               const std::vector<std::string>& arguments) {
   std::wstring command = L"\"" + executable.wstring() + L"\"";
   for (const std::string& argument : arguments) {
-    command.append(L" \"");
-    command.append(widen(argument));
-    command.push_back(L'"');
+    command.push_back(L' ');
+    // Most arguments are paths made with path::string(); the path type is the
+    // exact way back.
+    append_quoted(command, std::filesystem::path(argument).wstring());
   }
   return command;
 }
@@ -85,8 +97,15 @@ std::string read_text_file(const std::filesystem::path& path) {
 
 std::string unique_suffix() {
   static std::random_device device;
+  static std::atomic<std::uint64_t> counter{0};
   const auto now = std::chrono::high_resolution_clock::now().time_since_epoch().count();
-  return std::to_string(now) + "-" + std::to_string(device());
+#if defined(_WIN32)
+  const std::string process = std::to_string(GetCurrentProcessId());
+#else
+  const std::string process = std::to_string(::getpid());
+#endif
+  return process + "-" + std::to_string(counter.fetch_add(1)) + "-" + std::to_string(now) + "-" +
+         std::to_string(device());
 }
 
 }  // namespace
@@ -140,14 +159,7 @@ ProcessResult run_process(const std::filesystem::path& executable,
       std::filesystem::temp_directory_path() / ("rr-proc-err-" + unique_suffix() + ".txt");
 
 #if defined(_WIN32)
-  std::wstring command = L"\"" + executable.wstring() + L"\"";
-  for (const std::string& argument : arguments) {
-    command.append(L" \"");
-    for (const char c : argument) {
-      command.push_back(static_cast<wchar_t>(static_cast<unsigned char>(c)));
-    }
-    command.push_back(L'"');
-  }
+  const std::wstring command = command_line_for(executable, arguments);
 
   SECURITY_ATTRIBUTES attributes{};
   attributes.nLength = sizeof(attributes);
@@ -177,8 +189,8 @@ ProcessResult run_process(const std::filesystem::path& executable,
   PROCESS_INFORMATION process{};
   std::vector<wchar_t> mutable_command(command.begin(), command.end());
   mutable_command.push_back(L'\0');
-  const BOOL created = CreateProcessW(nullptr, mutable_command.data(), nullptr, nullptr, TRUE, 0,
-                                      nullptr, nullptr, &startup, &process);
+  const BOOL created = CreateProcessW(nullptr, mutable_command.data(), nullptr, nullptr, TRUE,
+                                      CREATE_NO_WINDOW, nullptr, nullptr, &startup, &process);
   CloseHandle(out_handle);
   CloseHandle(err_handle);
   if (created == 0) {
@@ -339,6 +351,22 @@ ChildProcess ChildProcess::spawn(const std::filesystem::path& executable,
   return child;
 }
 
+bool ChildProcess::running() const {
+  if (!started_ || reaped_) {
+    return false;
+  }
+#if defined(_WIN32)
+  return handle_ != nullptr &&
+         WaitForSingleObject(static_cast<HANDLE>(handle_), 0) == WAIT_TIMEOUT;
+#else
+  siginfo_t info{};
+  if (::waitid(P_PID, static_cast<id_t>(process_id_), &info, WEXITED | WNOHANG | WNOWAIT) != 0) {
+    return errno == EINTR;
+  }
+  return info.si_pid == 0;
+#endif
+}
+
 void ChildProcess::terminate() {
   if (!started_ || reaped_) {
     return;
@@ -386,6 +414,21 @@ bool wait_for_file(const std::filesystem::path& path, int milliseconds) {
   }
   std::error_code error;
   return std::filesystem::exists(path, error) && !error;
+}
+
+bool wait_for_file(const std::filesystem::path& path, const ChildProcess& child) {
+  for (;;) {
+    // Asked first: a child that ends after this look has written its file
+    // before it ended.
+    const bool running = child.running();
+    if (!read_text_file(path).empty()) {
+      return true;
+    }
+    if (!running) {
+      return false;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
 }
 
 rackregistry::ProvenanceRecord provenance_for(std::string_view actor, std::uint64_t sequence) {

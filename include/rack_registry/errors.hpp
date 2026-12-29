@@ -110,18 +110,18 @@ enum class ErrorCategory : std::uint8_t {
 // apply are empty. `items` carries the ordered, deduplicated list relevant to
 // the rejection (for example the missing compatibility traits).
 struct ErrorDetail {
-  std::string operation;
-  std::string subject;
-  std::string related;
+  std::string operation{};
+  std::string subject{};
+  std::string related{};
   std::uint64_t expected = 0;
   std::uint64_t actual = 0;
-  std::vector<std::string> items;
+  std::vector<std::string> items{};
 };
 
 struct RackError {
   ErrorCode code = ErrorCode::Ok;
-  std::string message;
-  ErrorDetail detail;
+  std::string message{};
+  ErrorDetail detail{};
 };
 
 [[nodiscard]] RACK_REGISTRY_API ErrorCategory category_of(ErrorCode code) noexcept;

@@ -109,6 +109,11 @@ bool is_valid_utf8(std::string_view text) noexcept {
 }
 
 bool has_no_control_characters(std::string_view text) noexcept {
+  // decode_one does not tell overlong forms, surrogates and values above
+  // U+10FFFF from well-formed text, so the text is validated first.
+  if (!is_valid_utf8(text)) {
+    return false;
+  }
   std::size_t index = 0;
   while (index < text.size()) {
     const std::uint32_t code_point = decode_one(text, index);

@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <array>
+#include <iterator>
 #include <string>
 #include <utility>
 #include <vector>
@@ -26,7 +27,6 @@ namespace internal {
 namespace {
 
 constexpr std::string_view kRackDigestDomain = "rack-registry.rack-record.v1";
-constexpr std::string_view kSnapshotDigestDomain = "rack-registry.snapshot.v1";
 
 // Fixed part of the file header: magic, four u32 fields, two u64 fields, three
 // producer version fields, the payload length, the payload digest, the producer
@@ -160,9 +160,13 @@ bool read_traits(ByteReader& reader, TraitSet& traits, RackError& error, std::st
     }
     collected.push_back(trait.value());
   }
+  const bool canonical = std::is_sorted(collected.begin(), collected.end());
   const auto set = TraitSet::create(std::move(collected));
   if (!set) {
     return fail_from(error, set.error(), what);
+  }
+  if (!canonical) {
+    return fail(error, ErrorCode::InvalidStateEncoding, corrupt("traits are not in canonical order"));
   }
   traits = set.value();
   return true;
@@ -212,6 +216,7 @@ bool read_domain_references(ByteReader& reader, std::vector<Reference>& referenc
     }
     collected.push_back(reference.value());
   }
+  const bool canonical = std::is_sorted(collected.begin(), collected.end());
   std::sort(collected.begin(), collected.end(),
             [](const Reference& a, const Reference& b) { return a < b; });
   for (std::size_t i = 1; i < collected.size(); ++i) {
@@ -219,6 +224,10 @@ bool read_domain_references(ByteReader& reader, std::vector<Reference>& referenc
       return fail(error, ErrorCode::DuplicateDomainReference,
                   corrupt("a domain reference appears more than once"));
     }
+  }
+  if (!canonical) {
+    return fail(error, ErrorCode::InvalidStateEncoding,
+                corrupt("domain references are not in canonical order"));
   }
   references = std::move(collected);
   return true;
@@ -335,7 +344,8 @@ bool read_member(ByteReader& reader, MemberRecord& member, RackError& error) {
       if (!shared_class) {
         return fail_from(error, shared_class.error(), "shared mount class");
       }
-      const auto created = MountSpan::shared(span.value(), shared_class.value(), share_capacity);
+      const auto created =
+          MountSpan::shared_as_stored(span.value(), shared_class.value(), share_capacity);
       if (!created) {
         return fail_from(error, created.error(), "shared mount span");
       }
@@ -670,6 +680,10 @@ bool read_rack_record(ByteReader& reader, RackRecord& record, RackError& error) 
       return fail(error, ErrorCode::DuplicateMemberId,
                   corrupt("a member identity appears more than once in one rack"));
     }
+    if (std::next(inserted.first) != decoded.members.end()) {
+      return fail(error, ErrorCode::InvalidStateEncoding,
+                  corrupt("members are not in canonical order"));
+    }
   }
 
   std::uint32_t provenance_count = 0;
@@ -890,9 +904,11 @@ Result<std::vector<RackRecord>> decode_snapshot_payload(const std::uint8_t* data
                                   .actual = reader.remaining()});
   }
 
-  std::sort(racks.begin(), racks.end(), [](const RackRecord& a, const RackRecord& b) {
+  const auto identity_less = [](const RackRecord& a, const RackRecord& b) {
     return a.structure.id < b.structure.id;
-  });
+  };
+  const bool canonical = std::is_sorted(racks.begin(), racks.end(), identity_less);
+  std::sort(racks.begin(), racks.end(), identity_less);
   for (std::size_t i = 1; i < racks.size(); ++i) {
     if (racks[i].structure.id == racks[i - 1].structure.id) {
       return make_error(ErrorCode::DuplicateRackId,
@@ -900,6 +916,10 @@ Result<std::vector<RackRecord>> decode_snapshot_payload(const std::uint8_t* data
                         ErrorDetail{.operation = "decode_snapshot_payload",
                                     .subject = racks[i].structure.id.text()});
     }
+  }
+  if (!canonical) {
+    return make_error(ErrorCode::InvalidStateEncoding, "stored racks are not in canonical order",
+                      ErrorDetail{.operation = "decode_snapshot_payload"});
   }
   return racks;
 }
@@ -922,9 +942,9 @@ std::vector<std::uint8_t> RackSnapshot::to_bytes() const {
   header.u32(internal::kPayloadKindSnapshot);
   header.u64(store_epoch_.value());
   header.u64(store_sequence_.value());
-  header.u32(kVersionMajor);
-  header.u32(kVersionMinor);
-  header.u32(kVersionPatch);
+  for (const std::uint32_t part : producer_version_) {
+    header.u32(part);
+  }
   header.u64(payload.size());
   header.digest(payload_digest);
   header.u8(produced_by_.has_value() ? 1u : 0u);
@@ -1001,9 +1021,6 @@ Result<RackSnapshot> RackSnapshot::from_bytes(const std::uint8_t* data, std::siz
                       ErrorDetail{.operation = "RackSnapshot::from_bytes"});
   }
   (void)magic;
-  (void)producer_major;
-  (void)producer_minor;
-  (void)producer_patch;
 
   if (format_version != kStateFormatVersion) {
     return make_error(ErrorCode::UnsupportedFormatVersion,
@@ -1034,24 +1051,14 @@ Result<RackSnapshot> RackSnapshot::from_bytes(const std::uint8_t* data, std::siz
                                   .actual = payload_kind});
   }
 
-  std::optional<SourceReference> producer;
+  std::string producer_text;
   if (has_producer > 1) {
     return make_error(ErrorCode::CorruptState, "state image producer flag is not a boolean",
                       ErrorDetail{.operation = "RackSnapshot::from_bytes"});
   }
-  if (has_producer == 1) {
-    std::string producer_text;
-    if (!reader.text(producer_text, kMaxSourceReferenceBytes)) {
-      return make_error(ErrorCode::TruncatedState, "state image producer identity is truncated",
-                        ErrorDetail{.operation = "RackSnapshot::from_bytes"});
-    }
-    const auto parsed = SourceReference::parse(producer_text);
-    if (!parsed) {
-      return make_error(ErrorCode::InvalidStateEncoding,
-                        "state image producer identity is invalid: " + parsed.error().message,
-                        ErrorDetail{.operation = "RackSnapshot::from_bytes"});
-    }
-    producer = parsed.value();
+  if (has_producer == 1 && !reader.text(producer_text, kMaxSourceReferenceBytes)) {
+    return make_error(ErrorCode::TruncatedState, "state image producer identity is truncated",
+                      ErrorDetail{.operation = "RackSnapshot::from_bytes"});
   }
 
   if (!reader.digest(header_digest)) {
@@ -1108,12 +1115,23 @@ Result<RackSnapshot> RackSnapshot::from_bytes(const std::uint8_t* data, std::siz
                       "state image store epoch is not a valid epoch",
                       ErrorDetail{.operation = "RackSnapshot::from_bytes", .actual = epoch});
   }
+  std::optional<SourceReference> producer;
+  if (has_producer == 1) {
+    const auto parsed = SourceReference::parse(producer_text);
+    if (!parsed) {
+      return make_error(ErrorCode::InvalidStateEncoding,
+                        "state image producer identity is invalid: " + parsed.error().message,
+                        ErrorDetail{.operation = "RackSnapshot::from_bytes"});
+    }
+    producer = parsed.value();
+  }
 
   RackSnapshot snapshot;
   snapshot.racks_ = std::move(racks).value();
   snapshot.store_epoch_ = epoch_value.value();
   snapshot.store_sequence_ = StoreSequence::create(sequence).value();
   snapshot.produced_by_ = producer;
+  snapshot.producer_version_ = {producer_major, producer_minor, producer_patch};
 
   const Status valid = snapshot.validate();
   if (!valid) {

@@ -10,19 +10,24 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <exception>
+#include <limits>
 #include <random>
 #include <string>
 #include <system_error>
+#include <thread>
 #include <utility>
 
 #include "rack_registry/text.hpp"
 
 #if defined(_WIN32)
 #include <windows.h>
+#include <io.h>
 #else
 #include <cerrno>
 #include <csignal>
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -34,11 +39,10 @@ namespace {
 
 Status io_failure(const std::string& action, const std::filesystem::path& path,
                   const std::string& reason) {
-  return make_error(ErrorCode::IoFailure, action + " failed for " + path.string() + ": " + reason,
-                    ErrorDetail{.operation = action, .subject = path.string()});
+  return make_error(ErrorCode::IoFailure, action + " failed for " + path_text(path) + ": " + reason,
+                    ErrorDetail{.operation = action, .subject = path_text(path)});
 }
 
-std::string path_text(const std::filesystem::path& path) { return path.string(); }
 
 #if defined(_WIN32)
 
@@ -57,7 +61,7 @@ std::string last_error_text() {
     const std::wstring wide(buffer, length);
     text.reserve(wide.size());
     for (const wchar_t wc : wide) {
-      text.push_back(wc >= 0 && wc < 128 ? static_cast<char>(wc) : '?');
+      text.push_back(static_cast<unsigned int>(wc) < 128u ? static_cast<char>(wc) : '?');
     }
     while (!text.empty() && (text.back() == '\r' || text.back() == '\n' || text.back() == ' ')) {
       text.pop_back();
@@ -164,25 +168,75 @@ Status write_file(const std::filesystem::path& path, const std::vector<std::uint
 
 }  // namespace
 
+std::string path_text(const std::filesystem::path& path) {
+  const std::u8string text = path.u8string();
+  return std::string(text.begin(), text.end());
+}
+
+LockGuard::LockGuard(const std::filesystem::path& path) noexcept {
+  constexpr int kAttempts = 5000;
+#if defined(_WIN32)
+  std::filesystem::path name;
+  try {
+    name = path;
+    name += ".lock.guard";
+  } catch (const std::exception&) {
+    return;
+  }
+  for (int attempt = 0; attempt < kAttempts; ++attempt) {
+    const HANDLE handle =
+        CreateFileW(name.c_str(), GENERIC_WRITE | DELETE, 0, nullptr, OPEN_ALWAYS,
+                    FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+    if (handle != INVALID_HANDLE_VALUE) {
+      handle_ = handle;
+      held_ = true;
+      return;
+    }
+    const DWORD code = GetLastError();
+    if (code != ERROR_SHARING_VIOLATION && code != ERROR_ACCESS_DENIED &&
+        code != ERROR_DELETE_PENDING) {
+      // No guard is possible here, for example because the directory is missing.
+      // The step that follows reports that itself.
+      held_ = true;
+      return;
+    }
+    Sleep(2);
+  }
+#else
+  const std::filesystem::path directory = path.has_parent_path() ? path.parent_path() : ".";
+  descriptor_ = ::open(directory.c_str(), O_RDONLY | O_CLOEXEC);
+  if (descriptor_ < 0) {
+    held_ = true;
+    return;
+  }
+  for (int attempt = 0; attempt < kAttempts; ++attempt) {
+    if (::flock(descriptor_, LOCK_EX | LOCK_NB) == 0) {
+      held_ = true;
+      return;
+    }
+    if (errno != EWOULDBLOCK && errno != EINTR) {
+      held_ = true;
+      return;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+#endif
+}
+
+LockGuard::~LockGuard() {
+#if defined(_WIN32)
+  if (handle_ != nullptr) {
+    CloseHandle(handle_);
+  }
+#else
+  if (descriptor_ >= 0) {
+    (void)::close(descriptor_);
+  }
+#endif
+}
+
 Result<std::vector<std::uint8_t>> read_file(const std::filesystem::path& path,
                                             std::uint64_t max_bytes) {
-  std::error_code error;
-  const auto size = std::filesystem::file_size(path, error);
-  if (error) {
-    return make_error(ErrorCode::IoFailure,
-                      "cannot determine the size of " + path_text(path) + ": " + error.message(),
-                      ErrorDetail{.operation = "read", .subject = path_text(path)});
-  }
-  if (size > max_bytes) {
-    return make_error(ErrorCode::StateTooLarge,
-                      "state file " + path_text(path) + " declares " + std::to_string(size) +
-                          " bytes which exceeds the accepted bound",
-                      ErrorDetail{.operation = "read",
-                                  .subject = path_text(path),
-                                  .expected = max_bytes,
-                                  .actual = size});
-  }
-
   std::FILE* stream = nullptr;
 #if defined(_WIN32)
   if (_wfopen_s(&stream, path.c_str(), L"rb") != 0) {
@@ -195,7 +249,30 @@ Result<std::vector<std::uint8_t>> read_file(const std::filesystem::path& path,
     return make_error(ErrorCode::IoFailure, "cannot open " + path_text(path) + " for reading",
                       ErrorDetail{.operation = "read", .subject = path_text(path)});
   }
-
+  // The size of the open file. The name may stand for another file by now.
+#if defined(_WIN32)
+  const std::int64_t length = _filelengthi64(_fileno(stream));
+#else
+  struct stat info {};
+  const std::int64_t length =
+      ::fstat(::fileno(stream), &info) == 0 && S_ISREG(info.st_mode) ? std::int64_t{info.st_size} : -1;
+#endif
+  if (length < 0) {
+    std::fclose(stream);
+    return make_error(ErrorCode::IoFailure, "cannot determine the size of " + path_text(path),
+                      ErrorDetail{.operation = "read", .subject = path_text(path)});
+  }
+  const std::uint64_t size = static_cast<std::uint64_t>(length);
+  if (size > max_bytes) {
+    std::fclose(stream);
+    return make_error(ErrorCode::StateTooLarge,
+                      "state file " + path_text(path) + " declares " + std::to_string(size) +
+                          " bytes which exceeds the accepted bound",
+                      ErrorDetail{.operation = "read",
+                                  .subject = path_text(path),
+                                  .expected = max_bytes,
+                                  .actual = size});
+  }
   std::vector<std::uint8_t> data;
   data.resize(static_cast<std::size_t>(size));
   std::size_t offset = 0;
@@ -424,25 +501,26 @@ std::optional<std::uint64_t> file_size(const std::filesystem::path& path) noexce
 }
 
 std::vector<std::filesystem::path> list_directory_matching(
-    const std::filesystem::path& directory, const std::string& prefix) {
+    const std::filesystem::path& directory, const std::filesystem::path& prefix) {
   std::vector<std::filesystem::path> matches;
   std::error_code error;
   if (!std::filesystem::is_directory(directory, error) || error) {
     return matches;
   }
-  for (const auto& entry : std::filesystem::directory_iterator(directory, error)) {
-    if (error) {
-      break;
-    }
-    const std::string name = entry.path().filename().string();
-    if (name.size() >= prefix.size() && name.compare(0, prefix.size(), prefix) == 0) {
-      matches.push_back(entry.path());
+  // Compared in the form of the platform, so a foreign name of any script in
+  // the directory cannot fail to convert.
+  const auto& wanted = prefix.native();
+  std::filesystem::directory_iterator entry(directory, error);
+  for (; !error && entry != std::filesystem::directory_iterator(); entry.increment(error)) {
+    const std::filesystem::path name = entry->path().filename();
+    if (name.native().compare(0, wanted.size(), wanted) == 0) {
+      matches.push_back(entry->path());
     }
   }
-  std::sort(matches.begin(), matches.end(), [](const std::filesystem::path& a,
-                                               const std::filesystem::path& b) {
-    return byte_less(a.filename().string(), b.filename().string());
-  });
+  std::sort(matches.begin(), matches.end(),
+            [](const std::filesystem::path& a, const std::filesystem::path& b) {
+              return byte_less(path_text(a.filename()), path_text(b.filename()));
+            });
   return matches;
 }
 
@@ -525,16 +603,25 @@ bool process_is_alive(std::uint64_t pid, const std::optional<std::uint64_t>& sta
     return false;
   }
 #if defined(_WIN32)
-  const HANDLE handle =
-      OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(pid));
-  if (handle == nullptr) {
+  if (pid > std::numeric_limits<DWORD>::max()) {
     return false;
   }
-  DWORD exit_code = 0;
-  const bool alive = GetExitCodeProcess(handle, &exit_code) != 0 && exit_code == STILL_ACTIVE;
-  CloseHandle(handle);
-  if (!alive) {
-    return false;
+  const HANDLE handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE,
+                                    static_cast<DWORD>(pid));
+  if (handle == nullptr) {
+    // Only an identifier that belongs to nobody proves that the process is gone.
+    // A process of another account refuses this question and is running.
+    if (GetLastError() == ERROR_INVALID_PARAMETER) {
+      return false;
+    }
+  } else {
+    // Not the exit code: 259 stands for a running process, and a process may
+    // end with it.
+    const bool ended = WaitForSingleObject(handle, 0) == WAIT_OBJECT_0;
+    CloseHandle(handle);
+    if (ended) {
+      return false;
+    }
   }
 #else
   if (::kill(static_cast<pid_t>(pid), 0) != 0 && errno == ESRCH) {

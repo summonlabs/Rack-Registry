@@ -44,8 +44,10 @@ int main() {
   RackGeneration generation = registered.value().generation;
   MembershipGeneration membership = registered.value().membership_generation;
 
+  // True as long as every placement was answered the way the comments say.
+  bool as_expected = true;
   const auto insert = [&](std::string_view member, std::string_view asset, const MountSpan& mount,
-                          std::uint64_t sequence) {
+                          std::uint64_t sequence, bool legal = true) {
     InsertMemberRequest request;
     request.rack_id = rack_id;
     request.precondition.expected_generation = generation;
@@ -57,11 +59,12 @@ int main() {
     const auto receipt = registry.insert_member(request);
     if (!receipt) {
       std::cout << "  rejected: " << describe(receipt.error()) << "\n";
-      return false;
+      as_expected = as_expected && !legal;
+      return;
     }
     generation = receipt.value().generation;
     membership = receipt.value().membership_generation;
-    return true;
+    as_expected = as_expected && legal;
   };
 
   std::cout << "half-open ranges: unit U2 spans slots "
@@ -106,7 +109,7 @@ int main() {
 
   std::cout << "an overlapping placement and a shared mount:\n";
   insert("rm:overlap", "asset:overlap",
-         MountSpan::full_units(RackUnitRange::inclusive(2, 3).value()).value(), 7);
+         MountSpan::full_units(RackUnitRange::inclusive(2, 3).value()).value(), 7, false);
 
   const auto shared_class = SharedMountClass::parse("smc:psu-bay").value();
   const SlotRange shared_span =
@@ -118,7 +121,7 @@ int main() {
          MountSpan::shared(shared_span, shared_class, 2).value(), 9);
   std::cout << "  a third occupant of a two-place shared mount:\n";
   insert("rm:psu-3", "asset:psu-3",
-         MountSpan::shared(shared_span, shared_class, 2).value(), 10);
+         MountSpan::shared(shared_span, shared_class, 2).value(), 10, false);
   // A zero-U member occupies no slot and therefore never conflicts.
   insert("rm:cable-manager", "asset:cable-manager", MountSpan::zero_u(), 11);
 
@@ -150,5 +153,9 @@ int main() {
   }
 
   std::cout << "rack digest " << registry.rack(rack_id).value().state_digest().to_hex() << "\n";
+  if (!as_expected) {
+    std::cerr << "a placement was not answered as expected\n";
+    return 1;
+  }
   return 0;
 }

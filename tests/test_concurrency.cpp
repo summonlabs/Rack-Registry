@@ -48,6 +48,10 @@ RR_TEST(concurrent_readers_never_observe_a_partial_mutation) {
 
   // One writer inserts members, each time advancing both generations together.
   std::thread writer([&]() {
+    // The readers look before, during and after the changes.
+    while (observations.load() == 0 && violations.load() == 0) {
+      std::this_thread::yield();
+    }
     RackGeneration generation = registered.value().generation;
     MembershipGeneration membership = registered.value().membership_generation;
     for (int index = 0; index < 40; ++index) {
@@ -138,6 +142,7 @@ RR_TEST(concurrent_mutators_are_serialized_by_their_preconditions) {
   std::atomic<int> stale{0};
   std::atomic<int> overlaps{0};
   std::atomic<int> unexpected{0};
+  std::atomic<int> planned{0};
 
   std::vector<std::thread> threads;
   for (int thread_index = 0; thread_index < kThreads; ++thread_index) {
@@ -147,6 +152,13 @@ RR_TEST(concurrent_mutators_are_serialized_by_their_preconditions) {
         // precondition decide the race. A stale command must be refused rather
         // than applied to a generation it was not planned against.
         const auto view = registry.rack(concurrent_rack());
+        if (attempt == 0) {
+          // All first commands are planned against one generation.
+          planned.fetch_add(1);
+          while (planned.load() < kThreads) {
+            std::this_thread::yield();
+          }
+        }
         if (!view) {
           unexpected.fetch_add(1);
           continue;
@@ -230,6 +242,10 @@ RR_TEST(concurrent_store_queries_never_observe_an_unpublished_mutation) {
   std::atomic<std::uint64_t> observations{0};
 
   std::thread writer([&]() {
+    // The readers look before, during and after the changes.
+    while (observations.load() == 0 && violations.load() == 0) {
+      std::this_thread::yield();
+    }
     RackGeneration generation = registered.value().generation;
     MembershipGeneration membership = registered.value().membership_generation;
     for (int index = 0; index < 12; ++index) {

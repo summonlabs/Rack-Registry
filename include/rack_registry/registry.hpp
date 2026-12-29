@@ -26,7 +26,9 @@ namespace rackregistry {
 // answered from the idempotency table of the rack instead of being applied:
 // the state did not change, and every counter in the receipt is the counter
 // the original application produced. `state_digest` is the canonical digest of
-// the rack after the operation.
+// the rack after the operation, which a replay takes from the generation
+// evidence; once that evidence has been evicted a replay carries the digest of
+// the current state instead.
 struct MutationReceipt {
   OperationKind operation = OperationKind::RegisterRack;
   RackId rack_id{};
@@ -103,7 +105,9 @@ class RACK_REGISTRY_API RackRegistry {
   [[nodiscard]] Result<MutationReceipt> register_rack(const RegisterRackRequest& request);
 
   // Replaces the structural definition of an existing rack. Rejected when the
-  // rack lifecycle state forbids structural mutation, when the expected
+  // rack lifecycle state forbids structural mutation (a request that changes
+  // nothing but domain associations needs only the domain capability of the
+  // state, which Maintenance has), when the expected
   // generation is stale, when the new extent would leave an existing member
   // outside the rack, or when the new profile no longer satisfies an existing
   // member's requirements.
@@ -185,7 +189,8 @@ class RACK_REGISTRY_API RackRegistry {
 
   // Replaces the whole registry from a snapshot, re-validating every invariant.
   // A snapshot that violates an invariant is rejected and the registry is left
-  // unchanged.
+  // unchanged. A rack that returns to a generation this registry still retains
+  // keeps the generations retained before it.
   [[nodiscard]] Status restore(const RackSnapshot& snapshot);
 
   // -------------------------------------------------------------------------

@@ -52,8 +52,10 @@ inline constexpr std::size_t kWriteStageCount = 8;
 using FaultHook = std::function<void(WriteStage)>;
 
 struct StoreOptions {
-  // Path of the state file. The store also owns "<path>.prev" and
-  // "<path>.lock" and creates "<path>.tmp-<pid>-<counter>" while publishing.
+  // Path of the state file. The store also owns "<path>.prev", "<path>.lock"
+  // and "<path>.rejected" (a state file that failed verification, kept when the
+  // next generation is published), and creates "<path>.tmp-..." and
+  // "<path>.lock.guard" while it works.
   std::filesystem::path path{};
 
   // Identity of the writer that will own this store. Required for a writable

@@ -8,6 +8,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
@@ -17,6 +18,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "rack_registry/rack_registry.hpp"
@@ -70,18 +72,27 @@ class Arguments {
         if (equals != std::string::npos) {
           value = name.substr(equals + 1);
           name = name.substr(0, equals);
-        } else if (std::find(flags.begin(), flags.end(), name) != flags.end()) {
+        }
+        if (std::find(known.begin(), known.end(), name) == known.end()) {
+          return usage_error("unknown option --" + name);
+        }
+        const bool flag = std::find(flags.begin(), flags.end(), name) != flags.end();
+        if (flag && equals != std::string::npos) {
+          // "--json=false" must not switch JSON on.
+          return usage_error("option --" + name + " takes no value");
+        }
+        if (flag) {
           value = "true";
-        } else {
+        } else if (equals == std::string::npos) {
           if (i + 1 >= tokens_.size()) {
             return usage_error("option --" + name + " requires a value");
           }
           value = tokens_[++i];
         }
-        if (std::find(known.begin(), known.end(), name) == known.end()) {
-          return usage_error("unknown option --" + name);
+        // Of two values one would be dropped without a word.
+        if (!values_.emplace(name, value).second) {
+          return usage_error("option --" + name + " is given more than once");
         }
-        values_[name] = value;
       } else {
         positional_.push_back(token);
       }
@@ -107,6 +118,9 @@ class Arguments {
 // ---------------------------------------------------------------------------
 
 inline std::string json_escape(std::string_view text) {
+  // JSON is UTF-8. Bytes that are not (a path on a POSIX system can hold any)
+  // are written one by one as escapes.
+  const bool utf8 = is_valid_utf8(text);
   std::string out;
   out.reserve(text.size() + 2);
   for (const char c : text) {
@@ -127,10 +141,12 @@ inline std::string json_escape(std::string_view text) {
         out.append("\\t");
         break;
       default:
-        if (static_cast<unsigned char>(c) < 0x20) {
-          std::ostringstream stream;
-          stream << "\\u" << std::hex << static_cast<int>(static_cast<unsigned char>(c));
-          out.append(stream.str());
+        if (static_cast<unsigned char>(c) < 0x20 ||
+            (!utf8 && static_cast<unsigned char>(c) >= 0x80)) {
+          constexpr std::string_view kDigits = "0123456789abcdef";
+          out.append("\\u00");
+          out.push_back(kDigits[static_cast<unsigned char>(c) >> 4]);
+          out.push_back(kDigits[static_cast<unsigned char>(c) & 0x0F]);
         } else {
           out.push_back(c);
         }
@@ -175,8 +191,14 @@ struct JsonObject {
 inline void print_error(const RackError& error) {
   std::cerr << "error: " << code_name(error.code) << "(" << code_value(error.code) << "): "
             << error.message;
+  if (!error.detail.operation.empty()) {
+    std::cerr << " [operation=" << error.detail.operation << "]";
+  }
   if (!error.detail.subject.empty()) {
     std::cerr << " [subject=" << error.detail.subject << "]";
+  }
+  if (!error.detail.related.empty()) {
+    std::cerr << " [related=" << error.detail.related << "]";
   }
   if (error.detail.expected != 0 || error.detail.actual != 0) {
     std::cerr << " [expected=" << error.detail.expected << " actual=" << error.detail.actual << "]";
@@ -322,24 +344,17 @@ inline std::uint64_t now_unix_ns() {
   return count > 0 ? static_cast<std::uint64_t>(count) : 0;
 }
 
-// Every option name any command accepts. Passing them all to the parser keeps
-// the "unknown option" check meaningful while allowing one shared list.
-inline const std::vector<std::string>& all_option_names() {
+// Options every command accepts, also one that has no use for them.
+inline const std::vector<std::string>& common_option_names() {
   static const std::vector<std::string> names = {
-      "state",      "writer",      "actor",         "at",           "request-id",
-      "json",       "units",       "profile",       "provides",     "power",
-      "cooling",    "label",       "expected-generation",
-      "expected-membership-generation",             "expected-state", "to",
-      "member",     "asset",       "mount",         "member-state", "requires",
-      "forbids",    "order",       "from",          "to-generation", "producer",
-      "source",     "source-ref",  "source-sequence", "note",       "out",
-      "allow-missing",             "recursive"};
+      "state",  "writer",     "actor",           "at",   "request-id", "json",
+      "source", "source-ref", "source-sequence", "note", "producer"};
   return names;
 }
 
 // Options that take no value.
 inline const std::vector<std::string>& all_flag_names() {
-  static const std::vector<std::string> flags = {"json", "allow-missing", "recursive"};
+  static const std::vector<std::string> flags = {"json", "allow-missing"};
   return flags;
 }
 

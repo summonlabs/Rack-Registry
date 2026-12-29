@@ -280,12 +280,19 @@ class MountSpan {
 
   [[nodiscard]] static Result<MountSpan> full(SlotRange span);
   [[nodiscard]] static Result<MountSpan> full_units(RackUnitRange units);
+  // The capacity lies between 1 and 1024, the interval the text form accepts.
   [[nodiscard]] static Result<MountSpan> shared(SlotRange span,
                                                 SharedMountClass shared_class,
                                                 std::uint32_t share_capacity);
   [[nodiscard]] static Result<MountSpan> shared_units(RackUnitRange units,
                                                       SharedMountClass shared_class,
                                                       std::uint32_t share_capacity);
+  // The same span with a capacity as released versions accepted it, without the
+  // upper bound of shared(). Only the state decoder uses it, so that a state
+  // file that already holds such a member stays readable.
+  [[nodiscard]] static Result<MountSpan> shared_as_stored(SlotRange span,
+                                                          SharedMountClass shared_class,
+                                                          std::uint32_t share_capacity);
   [[nodiscard]] static MountSpan zero_u() noexcept { return MountSpan{}; }
 
   // Canonical text form: "full:[1,3)", "shared:[1,3)/smc:psu-bay/2", "zero-u".

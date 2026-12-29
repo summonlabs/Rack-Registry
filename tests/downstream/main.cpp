@@ -9,9 +9,12 @@
 // repository would compose: register a rack, place members, query occupancy,
 // persist through the durable store and read the state back.
 
+#include <chrono>
 #include <filesystem>
 #include <iostream>
+#include <random>
 #include <string>
+#include <system_error>
 
 #include <rack_registry/rack_registry.hpp>
 
@@ -27,13 +30,24 @@ int fail(const char* what, const RackError& error) {
 }  // namespace
 
 int main(int argc, char** argv) {
-  const std::filesystem::path state_file =
-      argc > 1 ? std::filesystem::path(argv[1])
-               : std::filesystem::temp_directory_path() / "rack-registry-downstream.rrstate";
+  // Without an argument the state goes to a file of this run alone. A file
+  // named on the command line is used only when nothing is there yet: this
+  // program removes what it wrote, and nothing else.
+  std::filesystem::path state_file;
+  if (argc > 1) {
+    state_file = argv[1];
+  } else {
+    std::random_device device;
+    state_file = std::filesystem::temp_directory_path() /
+                 ("rack-registry-downstream-" +
+                  std::to_string(std::chrono::system_clock::now().time_since_epoch().count()) +
+                  "-" + std::to_string(device()) + ".rrstate");
+  }
   std::error_code error;
-  std::filesystem::remove(state_file, error);
-  std::filesystem::remove(std::filesystem::path(state_file.string() + ".prev"), error);
-  std::filesystem::remove(std::filesystem::path(state_file.string() + ".lock"), error);
+  if (std::filesystem::exists(state_file, error) || error) {
+    std::cerr << "downstream consumer failed: " << state_file << " exists already\n";
+    return 1;
+  }
 
   std::cout << "rack_registry " << version_string() << " state format " << kStateFormatVersion
             << "\n";
@@ -124,8 +138,9 @@ int main(int argc, char** argv) {
   const RegistryStats stats = store.value()->stats();
   std::cout << "  racks " << stats.rack_count << " members " << stats.member_count << "\n";
 
-  if (!store.value()->close()) {
-    return fail("close", store.value()->close().error());
+  const Status closed = store.value()->close();
+  if (!closed) {
+    return fail("close", closed.error());
   }
 
   // Reopen and prove the generation survived, then verify the file without
@@ -147,8 +162,9 @@ int main(int argc, char** argv) {
     std::cerr << "downstream consumer failed: reopened generation does not match\n";
     return 1;
   }
-  if (!reopened.value()->close()) {
-    return fail("close", reopened.value()->close().error());
+  const Status closed_again = reopened.value()->close();
+  if (!closed_again) {
+    return fail("close", closed_again.error());
   }
 
   const auto info = RackStore::inspect(state_file);
@@ -157,9 +173,11 @@ int main(int argc, char** argv) {
   }
   std::cout << "  verified " << info.value().to_text() << "\n";
 
-  std::filesystem::remove(state_file, error);
-  std::filesystem::remove(std::filesystem::path(state_file.string() + ".prev"), error);
-  std::filesystem::remove(std::filesystem::path(state_file.string() + ".lock"), error);
+  for (const char* suffix : {"", ".prev", ".lock"}) {
+    std::filesystem::path written = state_file;
+    written += suffix;
+    std::filesystem::remove(written, error);
+  }
   std::cout << "downstream consumer: ok\n";
   return 0;
 }

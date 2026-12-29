@@ -118,6 +118,14 @@ Result<SlotRange> parse_mount_coordinate(std::string_view text) {
 
 std::string uint64_text(std::uint64_t value) { return std::to_string(value); }
 
+constexpr std::uint32_t kMaxShareCapacity = 1024;
+
+RackError share_capacity_error(std::uint64_t capacity) {
+  return make_error(ErrorCode::InvalidMountSpan,
+                    "shared mount capacity must be between 1 and 1024",
+                    ErrorDetail{.operation = "MountSpan", .actual = capacity});
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -258,6 +266,11 @@ Result<SlotRange> SlotRange::half_unit(RackUnitIndex unit, HalfSlot half) {
     return make_error(ErrorCode::InvalidRange, "rack unit is outside the valid range",
                       ErrorDetail{.operation = "SlotRange", .actual = unit.value()});
   }
+  if (half != HalfSlot::Lower && half != HalfSlot::Upper) {
+    return make_error(ErrorCode::InvalidEnumValue, "half slot value is outside its domain",
+                      ErrorDetail{.operation = "SlotRange",
+                                  .actual = static_cast<std::uint64_t>(half)});
+  }
   const std::uint64_t first = static_cast<std::uint64_t>(unit.value() - 1u) *
                                   kMountSlotsPerRackUnit +
                               1u + static_cast<std::uint64_t>(half);
@@ -371,6 +384,15 @@ Result<MountSpan> MountSpan::full_units(RackUnitRange units) {
 
 Result<MountSpan> MountSpan::shared(SlotRange span, SharedMountClass shared_class,
                                     std::uint32_t share_capacity) {
+  auto result = shared_as_stored(span, std::move(shared_class), share_capacity);
+  if (result && share_capacity > kMaxShareCapacity) {
+    return share_capacity_error(share_capacity);
+  }
+  return result;
+}
+
+Result<MountSpan> MountSpan::shared_as_stored(SlotRange span, SharedMountClass shared_class,
+                                              std::uint32_t share_capacity) {
   if (!span.is_valid()) {
     return make_error(ErrorCode::InvalidMountSpan,
                       "shared-span mount requires a non-empty slot range",
@@ -454,10 +476,8 @@ Result<MountSpan> MountSpan::parse(std::string_view text) {
     if (!capacity) {
       return capacity.error();
     }
-    if (capacity.value() < 1 || capacity.value() > 1024) {
-      return make_error(ErrorCode::InvalidMountSpan,
-                        "shared mount capacity must be between 1 and 1024",
-                        ErrorDetail{.operation = "MountSpan", .actual = capacity.value()});
+    if (capacity.value() < 1 || capacity.value() > kMaxShareCapacity) {
+      return share_capacity_error(capacity.value());
     }
     return shared(span.value(), shared_class.value(),
                   static_cast<std::uint32_t>(capacity.value()));

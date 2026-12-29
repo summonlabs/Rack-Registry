@@ -29,6 +29,9 @@ enum class MemberChangeFlag : std::uint16_t {
   AssetReplaced = 1u << 3,
   StateChanged = 1u << 4,
   RequirementsChanged = 1u << 5,
+  // The member was placed anew although mount and asset are what they were: it
+  // left and came back, or was moved or replaced and then put back.
+  PlacementRenewed = 1u << 6,
 };
 
 [[nodiscard]] constexpr MemberChangeFlag operator|(MemberChangeFlag left,
@@ -104,7 +107,8 @@ struct RackDiff {
 
   std::vector<MemberChange> member_changes{};
 
-  // True when nothing at all differs between the two records.
+  // True when nothing at all differs between the authoritative state of the two
+  // records, counters included: exactly then their state digests are equal.
   [[nodiscard]] bool empty() const noexcept;
   [[nodiscard]] std::string to_text() const;
 };

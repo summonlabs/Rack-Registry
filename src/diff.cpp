@@ -73,6 +73,9 @@ std::string member_change_flag_text(MemberChangeFlag value) {
   if (has_flag(value, MemberChangeFlag::RequirementsChanged)) {
     parts.emplace_back("requirements_changed");
   }
+  if (has_flag(value, MemberChangeFlag::PlacementRenewed)) {
+    parts.emplace_back("placement_renewed");
+  }
   return join(parts, '|');
 }
 
@@ -105,6 +108,12 @@ std::string MemberChange::to_text() const {
     out.append(" to_requires=");
     out.append(current_requirements.has_value() ? current_requirements->required.to_text()
                                                 : std::string("<none>"));
+    out.append(" from_forbids=");
+    out.append(previous_requirements.has_value() ? previous_requirements->forbids.to_text()
+                                                 : std::string("<none>"));
+    out.append(" to_forbids=");
+    out.append(current_requirements.has_value() ? current_requirements->forbids.to_text()
+                                                : std::string("<none>"));
   }
   if (has_flag(flags, MemberChangeFlag::Added) ||
       has_flag(flags, MemberChangeFlag::Removed)) {
@@ -115,7 +124,9 @@ std::string MemberChange::to_text() const {
 }
 
 bool RackDiff::empty() const noexcept {
-  return !lifecycle_changed && !extent_changed &&
+  return from_generation == to_generation && from_revision == to_revision &&
+         from_membership_generation == to_membership_generation && !lifecycle_changed &&
+         !extent_changed &&
          !profile_changed && !label_changed && traits_added.empty() && traits_removed.empty() &&
          power_domains_added.empty() && power_domains_removed.empty() &&
          cooling_domains_added.empty() && cooling_domains_removed.empty() &&
@@ -288,6 +299,13 @@ RackDiff diff_records(const RackRecord& from, const RackRecord& to) {
       flags = flags | MemberChangeFlag::RequirementsChanged;
       change.previous_requirements = before.requirements;
       change.current_requirements = after.requirements;
+    }
+    if (!(before.created_at_membership_generation == after.created_at_membership_generation) ||
+        (!(before.mount_generation == after.mount_generation) &&
+         !has_flag(flags, MemberChangeFlag::Moved)) ||
+        (!(before.asset_generation == after.asset_generation) &&
+         !has_flag(flags, MemberChangeFlag::AssetReplaced))) {
+      flags = flags | MemberChangeFlag::PlacementRenewed;
     }
     if (flags != MemberChangeFlag::None) {
       change.flags = flags;

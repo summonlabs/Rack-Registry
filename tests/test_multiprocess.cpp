@@ -86,7 +86,7 @@ RR_TEST(a_live_writer_excludes_a_second_process) {
                                    hold_file.string()},
                                   directory.file("holder.out"), directory.file("holder.err"));
   RR_REQUIRE(holder.started());
-  RR_REQUIRE(rrtest::wait_for_file(marker, 30000));
+  RR_REQUIRE(rrtest::wait_for_file(marker, holder));
   const std::string held_epoch = read_marker(marker);
   RR_CHECK(!held_epoch.empty());
 
@@ -132,7 +132,7 @@ RR_TEST(a_writer_that_dies_releases_authority_to_the_next_process) {
                                    hold_file.string()},
                                   directory.file("holder.out"), directory.file("holder.err"));
   RR_REQUIRE(holder.started());
-  RR_REQUIRE(rrtest::wait_for_file(marker, 30000));
+  RR_REQUIRE(rrtest::wait_for_file(marker, holder));
   const std::uint64_t doomed_epoch = std::stoull(read_marker(marker));
 
   // Terminate the holder without giving it a chance to clean up, exactly as a
@@ -179,7 +179,7 @@ RR_TEST(operator_fencing_stops_a_live_writer_from_publishing) {
        "rack:mp", "rm:fenced", "1", "0", marker.string()},
       directory.file("child.out"), directory.file("child.err"));
   RR_REQUIRE(child.started());
-  RR_REQUIRE(rrtest::wait_for_file(marker, 30000));
+  RR_REQUIRE(rrtest::wait_for_file(marker, child));
   const std::string ready = read_marker(marker);
   RR_CHECK(ready.rfind("ready:", 0) == 0);
   const std::uint64_t writer_epoch = std::stoull(ready.substr(6));

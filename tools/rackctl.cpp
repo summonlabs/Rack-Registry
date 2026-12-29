@@ -9,12 +9,31 @@
 // commands open the store without taking writer authority, so they can run
 // while another process owns the store.
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdint>
+#include <exception>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <memory>
+#include <optional>
+#include <random>
 #include <string>
+#include <string_view>
+#include <system_error>
 #include <vector>
+
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <shellapi.h>
+#endif
 
 #include "cli_support.hpp"
 
@@ -95,16 +114,34 @@ Exit codes: 0 success, 1 usage error, 2 operation rejected.
 )";
 }
 
-std::string state_path(const Arguments& args) {
-  return args.get("state", kDefaultStateFile);
+// Arguments are UTF-8 on every platform, so a path is built from UTF-8 as well
+// and not from the system code page.
+std::filesystem::path path_from(const std::string& text) {
+  return std::filesystem::path(
+      std::u8string(reinterpret_cast<const char8_t*>(text.data()), text.size()));
 }
 
-std::optional<SourceReference> producer_of(const Arguments& args) {
+std::filesystem::path state_path(const Arguments& args) {
+  return path_from(args.get("state", kDefaultStateFile));
+}
+
+Result<std::optional<SourceReference>> producer_of(const Arguments& args) {
   const std::string text = args.get("producer", kDefaultProducer);
   if (text.empty()) {
-    return std::nullopt;
+    return std::optional<SourceReference>{};
   }
-  return SourceReference::parse(text).value();
+  const auto producer = SourceReference::parse(text);
+  if (!producer) {
+    return producer.error();
+  }
+  return std::optional<SourceReference>{producer.value()};
+}
+
+Result<std::uint64_t> time_of(const Arguments& args) {
+  if (!args.has("at")) {
+    return rackregistry::cli::now_unix_ns();
+  }
+  return rackregistry::cli::parse_u64(args.get("at"), "at");
 }
 
 Result<ProvenanceRecord> provenance_of(const Arguments& args) {
@@ -135,10 +172,11 @@ Result<ProvenanceRecord> provenance_of(const Arguments& args) {
     }
     provenance.source_sequence = sequence.value();
   }
-  const std::string at_text = args.get("at");
-  provenance.observed_at_unix_ns =
-      at_text.empty() ? rackregistry::cli::now_unix_ns()
-                      : rackregistry::cli::parse_u64(at_text, "at").value_or(0);
+  const auto at = time_of(args);
+  if (!at) {
+    return at.error();
+  }
+  provenance.observed_at_unix_ns = at.value();
   const auto note = Note::parse_or_none(args.get("note"));
   if (!note) {
     return note.error();
@@ -148,11 +186,10 @@ Result<ProvenanceRecord> provenance_of(const Arguments& args) {
 }
 
 Result<std::optional<RequestId>> request_id_of(const Arguments& args) {
-  const std::string text = args.get("request-id");
-  if (text.empty()) {
+  if (!args.has("request-id")) {
     return std::optional<RequestId>{};
   }
-  const auto id = RequestId::parse(text);
+  const auto id = RequestId::parse(args.get("request-id"));
   if (!id) {
     return id.error();
   }
@@ -175,13 +212,40 @@ Result<std::uint64_t> required_u64(const Arguments& args, std::string_view name)
 
 Result<LifecycleState> parse_state(std::string_view text) { return parse_lifecycle_state(text); }
 
+Result<MembershipPrecondition> membership_precondition_of(const Arguments& args) {
+  const auto generation = required_u64(args, "expected-generation");
+  if (!generation) {
+    return generation.error();
+  }
+  const auto membership = required_u64(args, "expected-membership-generation");
+  if (!membership) {
+    return membership.error();
+  }
+  const auto expected = RackGeneration::create(generation.value());
+  if (!expected) {
+    return expected.error();
+  }
+  const auto expected_membership = MembershipGeneration::create(membership.value());
+  if (!expected_membership) {
+    return expected_membership.error();
+  }
+  MembershipPrecondition precondition;
+  precondition.expected_generation = expected.value();
+  precondition.expected_membership_generation = expected_membership.value();
+  return precondition;
+}
+
 // Opens a store read-only. Never takes writer authority, so it is safe to run
 // against a store another process is writing.
 Result<std::unique_ptr<RackStore>> open_read(const Arguments& args, WriterId& writer_out) {
   StoreOptions options;
   options.path = state_path(args);
   options.read_only = true;
-  options.producer = producer_of(args);
+  const auto producer = producer_of(args);
+  if (!producer) {
+    return producer.error();
+  }
+  options.producer = producer.value();
   options.create_if_missing = args.has("allow-missing");
   const auto writer = WriterId::parse(args.get("writer", kDefaultWriter));
   if (!writer) {
@@ -194,7 +258,11 @@ Result<std::unique_ptr<RackStore>> open_read(const Arguments& args, WriterId& wr
 Result<std::unique_ptr<RackStore>> open_write(const Arguments& args) {
   StoreOptions options;
   options.path = state_path(args);
-  options.producer = producer_of(args);
+  const auto producer = producer_of(args);
+  if (!producer) {
+    return producer.error();
+  }
+  options.producer = producer.value();
   const auto writer = WriterId::parse(args.get("writer", kDefaultWriter));
   if (!writer) {
     return writer.error();
@@ -203,15 +271,42 @@ Result<std::unique_ptr<RackStore>> open_write(const Arguments& args) {
   return RackStore::open(options);
 }
 
+// A wrong argument is a usage error (1) when it could not be read at all.
 int finish(const RackError& error) {
   rackregistry::cli::print_error(error);
-  return error.code == ErrorCode::InvalidArgument || error.code == ErrorCode::EmptyValue ||
-                 error.code == ErrorCode::MalformedIdentity ||
-                 error.code == ErrorCode::InvalidCharacter ||
-                 error.code == ErrorCode::InvalidRange ||
-                 error.code == ErrorCode::InvalidEnumValue
-             ? kExitUsage
-             : kExitRejected;
+  return category_of(error.code) == ErrorCategory::Input ? kExitUsage : kExitRejected;
+}
+
+// What the store or the registry refused is a rejected operation (2) whatever
+// its code: a damaged file can carry the code of a malformed identity.
+int refused(const RackError& error) {
+  rackregistry::cli::print_error(error);
+  return kExitRejected;
+}
+
+// Every common option is read before the command runs, so that a wrong value
+// is refused before anything was opened, and also where it is not needed.
+Status check_common_options(const Arguments& args) {
+  if (args.has("state") && args.get("state").empty()) {
+    return Arguments::usage_error("--state requires a path");
+  }
+  const auto writer = WriterId::parse(args.get("writer", kDefaultWriter));
+  if (!writer) {
+    return writer.error();
+  }
+  const auto producer = producer_of(args);
+  if (!producer) {
+    return producer.error();
+  }
+  const auto provenance = provenance_of(args);
+  if (!provenance) {
+    return provenance.error();
+  }
+  const auto request_id = request_id_of(args);
+  if (!request_id) {
+    return request_id.error();
+  }
+  return Status{};
 }
 
 int report_receipt(const Arguments& args, const MutationReceipt& receipt) {
@@ -242,7 +337,7 @@ int command_list(const Arguments& args) {
   WriterId writer;
   auto store = open_read(args, writer);
   if (!store) {
-    return finish(store.error());
+    return refused(store.error());
   }
   const std::vector<RackView> racks = store.value()->racks();
   if (args.has("json")) {
@@ -290,11 +385,11 @@ int command_show(const Arguments& args) {
   WriterId writer;
   auto store = open_read(args, writer);
   if (!store) {
-    return finish(store.error());
+    return refused(store.error());
   }
   const auto view = store.value()->rack(rack_id.value());
   if (!view) {
-    return finish(view.error());
+    return refused(view.error());
   }
   const RackView& rack = view.value();
   if (args.has("json")) {
@@ -384,11 +479,11 @@ int command_members(const Arguments& args) {
   WriterId writer;
   auto store = open_read(args, writer);
   if (!store) {
-    return finish(store.error());
+    return refused(store.error());
   }
   const auto members = store.value()->members(rack_id.value(), order.value());
   if (!members) {
-    return finish(members.error());
+    return refused(members.error());
   }
   if (args.has("json")) {
     std::string out = "[";
@@ -440,11 +535,11 @@ int command_occupancy(const Arguments& args) {
   WriterId writer;
   auto store = open_read(args, writer);
   if (!store) {
-    return finish(store.error());
+    return refused(store.error());
   }
   const auto occupancy = store.value()->occupancy(rack_id.value());
   if (!occupancy) {
-    return finish(occupancy.error());
+    return refused(occupancy.error());
   }
   if (args.has("json")) {
     std::string out = "[";
@@ -485,11 +580,11 @@ int command_free(const Arguments& args) {
   WriterId writer;
   auto store = open_read(args, writer);
   if (!store) {
-    return finish(store.error());
+    return refused(store.error());
   }
   const auto free = store.value()->free_spans(rack_id.value());
   if (!free) {
-    return finish(free.error());
+    return refused(free.error());
   }
   std::cout << "descriptive only: these are unoccupied structural ranges, not capacity\n";
   for (const FreeSpan& span : free.value()) {
@@ -509,11 +604,11 @@ int command_shared(const Arguments& args) {
   WriterId writer;
   auto store = open_read(args, writer);
   if (!store) {
-    return finish(store.error());
+    return refused(store.error());
   }
   const auto shared = store.value()->shared_availability(rack_id.value());
   if (!shared) {
-    return finish(shared.error());
+    return refused(shared.error());
   }
   for (const SharedSpanAvailability& entry : shared.value()) {
     std::cout << entry.to_text() << "\n";
@@ -529,57 +624,64 @@ int command_diff(const Arguments& args) {
   if (!rack_id) {
     return finish(rack_id.error());
   }
+  std::optional<RackGeneration> from_generation;
+  std::optional<RackGeneration> to_generation;
+  for (const auto& [name, target] : {std::pair{"from", &from_generation},
+                                     std::pair{"to-generation", &to_generation}}) {
+    if (!args.has(name)) {
+      continue;
+    }
+    const auto number = rackregistry::cli::parse_u64(args.get(name), name);
+    if (!number) {
+      return finish(number.error());
+    }
+    const auto generation = RackGeneration::create(number.value());
+    if (!generation) {
+      return finish(generation.error());
+    }
+    *target = generation.value();
+  }
+  if (to_generation.has_value() && !from_generation.has_value()) {
+    return finish(Arguments::usage_error("--to-generation requires --from"));
+  }
+
   WriterId writer;
   auto store = open_read(args, writer);
   if (!store) {
-    return finish(store.error());
+    return refused(store.error());
   }
-  if (!args.has("from")) {
+  if (!from_generation.has_value()) {
+    const auto view = store.value()->rack(rack_id.value());
+    if (!view) {
+      return refused(view.error());
+    }
     // Without an explicit generation the comparison is against the retained
     // previous publication, which is the only comparison that survives a
     // restart.
     const auto diff = store.value()->diff_with_previous();
     if (!diff) {
-      return finish(diff.error());
+      return refused(diff.error());
     }
     std::cout << diff.value().to_text() << "\n";
     return kExitOk;
   }
 
-  const auto from = rackregistry::cli::parse_u64(args.get("from"), "from");
-  if (!from) {
-    return finish(from.error());
-  }
-  const auto from_generation = RackGeneration::create(from.value());
-  if (!from_generation) {
-    return finish(from_generation.error());
-  }
-
-  Result<RackDiff> diff = [&]() -> Result<RackDiff> {
-    if (!args.has("to-generation")) {
-      return store.value()->diff_generations(rack_id.value(), from_generation.value());
-    }
-    const auto to = rackregistry::cli::parse_u64(args.get("to-generation"), "to-generation");
-    if (!to) {
-      return to.error();
-    }
-    const auto to_generation = RackGeneration::create(to.value());
-    if (!to_generation) {
-      return to_generation.error();
-    }
-    return store.value()->diff_generations(rack_id.value(), from_generation.value(),
-                                           to_generation.value());
-  }();
+  const Result<RackDiff> diff =
+      to_generation.has_value()
+          ? store.value()->diff_generations(rack_id.value(), *from_generation, *to_generation)
+          : store.value()->diff_generations(rack_id.value(), *from_generation);
   if (!diff) {
     // The in-process generation ring starts empty after a restart, so a request
     // for a generation that is not retained falls back to the retained previous
-    // publication when that publication is exactly the requested generation.
+    // publication when that publication is exactly the requested generation and
+    // the other side of the comparison is the current one.
     if (diff.error().code == ErrorCode::GenerationNotRetained) {
       const auto previous = store.value()->diff_with_previous();
       if (previous) {
         for (const RackDiff& candidate : previous.value().racks_changed) {
           if (candidate.rack_id == rack_id.value() &&
-              candidate.from_generation == from_generation.value()) {
+              candidate.from_generation == *from_generation &&
+              (!to_generation.has_value() || candidate.to_generation == *to_generation)) {
             std::cout << candidate.to_text() << "\n";
             std::cout << "(compared against the retained previous publication)\n";
             return kExitOk;
@@ -587,7 +689,7 @@ int command_diff(const Arguments& args) {
         }
       }
     }
-    return finish(diff.error());
+    return refused(diff.error());
   }
   std::cout << diff.value().to_text() << "\n";
   return kExitOk;
@@ -596,7 +698,7 @@ int command_diff(const Arguments& args) {
 int command_verify(const Arguments& args) {
   const auto info = RackStore::inspect(state_path(args));
   if (!info) {
-    return finish(info.error());
+    return refused(info.error());
   }
   if (args.has("json")) {
     JsonObject object;
@@ -621,7 +723,7 @@ int command_recover(const Arguments& args) {
   WriterId writer;
   auto store = open_read(args, writer);
   if (!store) {
-    return finish(store.error());
+    return refused(store.error());
   }
   std::cout << store.value()->recovery().to_text() << "\n";
   return kExitOk;
@@ -630,7 +732,7 @@ int command_recover(const Arguments& args) {
 int command_lock_status(const Arguments& args) {
   const auto info = RackStore::query_writer_lock(state_path(args));
   if (!info) {
-    return finish(info.error());
+    return refused(info.error());
   }
   if (args.has("json")) {
     JsonObject object;
@@ -654,7 +756,7 @@ int command_rejections(const Arguments& args) {
   WriterId writer;
   auto store = open_read(args, writer);
   if (!store) {
-    return finish(store.error());
+    return refused(store.error());
   }
   const std::vector<RejectionRecord> rejections = store.value()->rejections();
   for (const RejectionRecord& rejection : rejections) {
@@ -666,39 +768,99 @@ int command_rejections(const Arguments& args) {
   return kExitOk;
 }
 
+// True when `out` is the state file or a file the store keeps beside it.
+bool belongs_to_store(const std::filesystem::path& out, const std::filesystem::path& state) {
+  for (const std::string_view suffix : {"", ".prev", ".lock", ".lock.guard", ".rejected"}) {
+    std::filesystem::path owned = state;
+    owned += suffix;
+    std::error_code error;
+    if (std::filesystem::equivalent(out, owned, error) && !error) {
+      return true;
+    }
+    // The file may not exist yet; then the names decide.
+    std::error_code left_error;
+    std::error_code right_error;
+    const std::filesystem::path left =
+        std::filesystem::weakly_canonical(std::filesystem::absolute(out, left_error), left_error);
+    const std::filesystem::path right = std::filesystem::weakly_canonical(
+        std::filesystem::absolute(owned, right_error), right_error);
+    if (!left_error && !right_error && left == right) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool write_whole_file(const std::filesystem::path& path, const std::vector<std::uint8_t>& bytes) {
+  std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+  if (!stream) {
+    return false;
+  }
+  stream.write(reinterpret_cast<const char*>(bytes.data()),
+               static_cast<std::streamsize>(bytes.size()));
+  stream.close();
+  return stream.good();
+}
+
 int command_export(const Arguments& args) {
+  const std::string out_text = args.get("out");
+  if (args.has("out") && out_text.empty()) {
+    return finish(Arguments::usage_error("--out requires a path"));
+  }
+  std::filesystem::path out_path = path_from(out_text);
+  // An export takes no writer authority, so it must never write over the store.
+  if (!out_text.empty() && belongs_to_store(out_path, state_path(args))) {
+    return finish(make_error(ErrorCode::InvalidArgument,
+                             "--out names a file of the store that is exported",
+                             ErrorDetail{.operation = "export", .subject = out_text}));
+  }
   WriterId writer;
   auto store = open_read(args, writer);
   if (!store) {
-    return finish(store.error());
+    return refused(store.error());
   }
   const RackSnapshot snapshot = store.value()->snapshot();
   const std::vector<std::uint8_t> bytes = snapshot.to_bytes();
-  const std::string out_path = args.get("out");
-  if (out_path.empty()) {
+  if (out_text.empty()) {
     std::cout << "state_digest " << snapshot.state_digest().to_hex() << "\n";
     std::cout << "bytes " << bytes.size() << "\n";
     return kExitOk;
   }
-  std::FILE* stream = nullptr;
-#if defined(_WIN32)
-  if (fopen_s(&stream, out_path.c_str(), "wb") != 0) {
-    stream = nullptr;
+
+  // The image is complete before it takes the place of an older one. Only a
+  // regular file is replaced; a device is written to as it is.
+  std::error_code error;
+  const std::filesystem::file_type type = std::filesystem::status(out_path, error).type();
+  bool written = false;
+  if (type == std::filesystem::file_type::regular ||
+      type == std::filesystem::file_type::not_found) {
+    if (type == std::filesystem::file_type::regular) {
+      const std::filesystem::path target = std::filesystem::canonical(out_path, error);
+      if (!error) {
+        out_path = target;  // through a link to the file it names
+      }
+    }
+    std::random_device device;
+    std::filesystem::path temp = out_path;
+    temp += ".tmp-" + std::to_string(device()) + "-" + std::to_string(device());
+    written = write_whole_file(temp, bytes);
+    if (written) {
+      error.clear();
+      std::filesystem::rename(temp, out_path, error);
+      written = !error;
+    }
+    if (!written) {
+      std::error_code ignored;
+      std::filesystem::remove(temp, ignored);
+    }
+  } else if (type != std::filesystem::file_type::directory) {
+    written = write_whole_file(out_path, bytes);
   }
-#else
-  stream = std::fopen(out_path.c_str(), "wb");
-#endif
-  if (stream == nullptr) {
-    return finish(make_error(ErrorCode::IoFailure, "cannot open " + out_path + " for writing",
-                             ErrorDetail{.operation = "export", .subject = out_path}));
+  if (!written) {
+    return refused(make_error(ErrorCode::IoFailure, "cannot write " + out_text,
+                              ErrorDetail{.operation = "export", .subject = out_text}));
   }
-  const std::size_t written = std::fwrite(bytes.data(), 1, bytes.size(), stream);
-  std::fclose(stream);
-  if (written != bytes.size()) {
-    return finish(make_error(ErrorCode::IoFailure, "writing " + out_path + " was incomplete",
-                             ErrorDetail{.operation = "export", .subject = out_path}));
-  }
-  std::cout << "exported " << bytes.size() << " bytes to " << out_path << "\n";
+  std::cout << "exported " << bytes.size() << " bytes to " << out_text << "\n";
   std::cout << "state_digest " << snapshot.state_digest().to_hex() << "\n";
   return kExitOk;
 }
@@ -720,7 +882,10 @@ int command_register(const Arguments& args) {
   if (!unit_count) {
     return finish(unit_count.error());
   }
-  const auto profile_id = CompatibilityProfileId::parse(args.get("profile", "cp:default"));
+  if (!args.has("profile")) {
+    return finish(Arguments::usage_error("--profile is required"));
+  }
+  const auto profile_id = CompatibilityProfileId::parse(args.get("profile"));
   if (!profile_id) {
     return finish(profile_id.error());
   }
@@ -764,11 +929,11 @@ int command_register(const Arguments& args) {
 
   auto store = open_write(args);
   if (!store) {
-    return finish(store.error());
+    return refused(store.error());
   }
   const auto receipt = store.value()->register_rack(request);
   if (!receipt) {
-    return finish(receipt.error());
+    return refused(receipt.error());
   }
   return report_receipt(args, receipt.value());
 }
@@ -791,7 +956,12 @@ int command_set_structure(const Arguments& args) {
   if (!expected) {
     return finish(expected.error());
   }
-  const auto profile_id = CompatibilityProfileId::parse(args.get("profile", "cp:default"));
+  // The structure is replaced as a whole: a profile that is not named must not
+  // become another one.
+  if (!args.has("profile")) {
+    return finish(Arguments::usage_error("--profile is required"));
+  }
+  const auto profile_id = CompatibilityProfileId::parse(args.get("profile"));
   if (!profile_id) {
     return finish(profile_id.error());
   }
@@ -825,11 +995,11 @@ int command_set_structure(const Arguments& args) {
 
   auto store = open_write(args);
   if (!store) {
-    return finish(store.error());
+    return refused(store.error());
   }
   const auto receipt = store.value()->set_rack_structure(request);
   if (!receipt) {
-    return finish(receipt.error());
+    return refused(receipt.error());
   }
   return report_receipt(args, receipt.value());
 }
@@ -857,11 +1027,6 @@ int command_lifecycle(const Arguments& args) {
     return finish(!provenance ? provenance.error() : request_id.error());
   }
 
-  auto store = open_write(args);
-  if (!store) {
-    return finish(store.error());
-  }
-
   LifecycleState expected_state = LifecycleState::Defined;
   if (args.has("expected-state")) {
     const auto parsed = parse_state(args.get("expected-state"));
@@ -869,10 +1034,16 @@ int command_lifecycle(const Arguments& args) {
       return finish(parsed.error());
     }
     expected_state = parsed.value();
-  } else {
+  }
+
+  auto store = open_write(args);
+  if (!store) {
+    return refused(store.error());
+  }
+  if (!args.has("expected-state")) {
     const auto view = store.value()->rack(rack_id.value());
     if (!view) {
-      return finish(view.error());
+      return refused(view.error());
     }
     expected_state = view.value().lifecycle();
   }
@@ -887,7 +1058,7 @@ int command_lifecycle(const Arguments& args) {
 
   const auto receipt = store.value()->transition_lifecycle(request);
   if (!receipt) {
-    return finish(receipt.error());
+    return refused(receipt.error());
   }
   return report_receipt(args, receipt.value());
 }
@@ -921,7 +1092,10 @@ int command_insert(const Arguments& args) {
   if (!asset) {
     return finish(asset.error());
   }
-  const auto mount = rackregistry::cli::parse_mount(args.get("mount", "U1"));
+  if (!args.has("mount")) {
+    return finish(Arguments::usage_error("--mount is required"));
+  }
+  const auto mount = rackregistry::cli::parse_mount(args.get("mount"));
   if (!mount) {
     return finish(mount.error());
   }
@@ -957,11 +1131,11 @@ int command_insert(const Arguments& args) {
 
   auto store = open_write(args);
   if (!store) {
-    return finish(store.error());
+    return refused(store.error());
   }
   const auto receipt = store.value()->insert_member(request);
   if (!receipt) {
-    return finish(receipt.error());
+    return refused(receipt.error());
   }
   return report_receipt(args, receipt.value());
 }
@@ -971,10 +1145,9 @@ int command_remove(const Arguments& args) {
   if (!rack_id) {
     return finish(rack_id.error());
   }
-  const auto generation = required_u64(args, "expected-generation");
-  const auto membership = required_u64(args, "expected-membership-generation");
-  if (!generation || !membership) {
-    return finish(generation ? membership.error() : generation.error());
+  const auto precondition = membership_precondition_of(args);
+  if (!precondition) {
+    return finish(precondition.error());
   }
   if (!args.has("member")) {
     return finish(Arguments::usage_error("--member is required"));
@@ -991,20 +1164,18 @@ int command_remove(const Arguments& args) {
 
   RemoveMemberRequest request;
   request.rack_id = rack_id.value();
-  request.precondition.expected_generation = RackGeneration::create(generation.value()).value();
-  request.precondition.expected_membership_generation =
-      MembershipGeneration::create(membership.value()).value();
+  request.precondition = precondition.value();
   request.member_id = member_id.value();
   request.identity.provenance = provenance.value();
   request.identity.request_id = request_id.value();
 
   auto store = open_write(args);
   if (!store) {
-    return finish(store.error());
+    return refused(store.error());
   }
   const auto receipt = store.value()->remove_member(request);
   if (!receipt) {
-    return finish(receipt.error());
+    return refused(receipt.error());
   }
   return report_receipt(args, receipt.value());
 }
@@ -1014,10 +1185,9 @@ int command_move(const Arguments& args) {
   if (!rack_id) {
     return finish(rack_id.error());
   }
-  const auto generation = required_u64(args, "expected-generation");
-  const auto membership = required_u64(args, "expected-membership-generation");
-  if (!generation || !membership) {
-    return finish(generation ? membership.error() : generation.error());
+  const auto precondition = membership_precondition_of(args);
+  if (!precondition) {
+    return finish(precondition.error());
   }
   if (!args.has("member")) {
     return finish(Arguments::usage_error("--member is required"));
@@ -1038,9 +1208,7 @@ int command_move(const Arguments& args) {
 
   MoveMemberRequest request;
   request.rack_id = rack_id.value();
-  request.precondition.expected_generation = RackGeneration::create(generation.value()).value();
-  request.precondition.expected_membership_generation =
-      MembershipGeneration::create(membership.value()).value();
+  request.precondition = precondition.value();
   request.member_id = member_id.value();
   request.target_mount = mount.value();
   request.identity.provenance = provenance.value();
@@ -1048,11 +1216,11 @@ int command_move(const Arguments& args) {
 
   auto store = open_write(args);
   if (!store) {
-    return finish(store.error());
+    return refused(store.error());
   }
   const auto receipt = store.value()->move_member(request);
   if (!receipt) {
-    return finish(receipt.error());
+    return refused(receipt.error());
   }
   return report_receipt(args, receipt.value());
 }
@@ -1062,10 +1230,9 @@ int command_replace(const Arguments& args) {
   if (!rack_id) {
     return finish(rack_id.error());
   }
-  const auto generation = required_u64(args, "expected-generation");
-  const auto membership = required_u64(args, "expected-membership-generation");
-  if (!generation || !membership) {
-    return finish(generation ? membership.error() : generation.error());
+  const auto precondition = membership_precondition_of(args);
+  if (!precondition) {
+    return finish(precondition.error());
   }
   if (!args.has("member") || !args.has("asset")) {
     return finish(Arguments::usage_error("--member and --asset are required"));
@@ -1094,9 +1261,7 @@ int command_replace(const Arguments& args) {
 
   ReplaceMemberRequest request;
   request.rack_id = rack_id.value();
-  request.precondition.expected_generation = RackGeneration::create(generation.value()).value();
-  request.precondition.expected_membership_generation =
-      MembershipGeneration::create(membership.value()).value();
+  request.precondition = precondition.value();
   request.member_id = member_id.value();
   request.replacement_asset = asset.value();
   request.target_state = state.value();
@@ -1107,11 +1272,11 @@ int command_replace(const Arguments& args) {
 
   auto store = open_write(args);
   if (!store) {
-    return finish(store.error());
+    return refused(store.error());
   }
   const auto receipt = store.value()->replace_member(request);
   if (!receipt) {
-    return finish(receipt.error());
+    return refused(receipt.error());
   }
   return report_receipt(args, receipt.value());
 }
@@ -1124,13 +1289,13 @@ int command_takeover(const Arguments& args) {
   if (!writer) {
     return finish(writer.error());
   }
-  const std::string at_text = args.get("at");
-  const std::uint64_t at =
-      at_text.empty() ? rackregistry::cli::now_unix_ns()
-                      : rackregistry::cli::parse_u64(at_text, "at").value_or(0);
-  const auto info = RackStore::force_takeover(state_path(args), writer.value(), at);
+  const auto at = time_of(args);
+  if (!at) {
+    return finish(at.error());
+  }
+  const auto info = RackStore::force_takeover(state_path(args), writer.value(), at.value());
   if (!info) {
-    return finish(info.error());
+    return refused(info.error());
   }
   std::cout << "took over writer authority: " << info.value().to_text() << "\n";
   return kExitOk;
@@ -1186,14 +1351,87 @@ SplitArguments split_arguments(std::vector<std::string> tokens) {
 
 }  // namespace
 
-int main(int argc, char** argv) {
+namespace {
+
+// The options a command reads besides the common ones, and how many arguments
+// it takes. Anything else is refused: a requirement given to a command that
+// drops it, or a second file name, must not look accepted.
+struct CommandShape {
+  std::vector<std::string_view> names{};
+  std::size_t positionals = 0;
+  std::vector<std::string> options{};
+};
+
+const CommandShape* shape_of(std::string_view command) {
+  static const std::vector<CommandShape> shapes = {
+      {{"version", "verify", "lock-status", "takeover"}, 0, {}},
+      {{"list", "recover", "rejections"}, 0, {"allow-missing"}},
+      {{"export"}, 0, {"allow-missing", "out"}},
+      {{"show", "occupancy", "free", "shared"}, 1, {"allow-missing"}},
+      {{"members"}, 1, {"allow-missing", "order"}},
+      {{"diff"}, 1, {"allow-missing", "from", "to-generation"}},
+      {{"register", "init"}, 1, {"units", "profile", "provides", "power", "cooling", "label"}},
+      {{"set-structure"},
+       1,
+       {"units", "profile", "provides", "power", "cooling", "label", "expected-generation"}},
+      {{"lifecycle"}, 1, {"to", "expected-generation", "expected-state"}},
+      {{"insert"},
+       1,
+       {"member", "asset", "mount", "expected-generation", "expected-membership-generation",
+        "member-state", "requires", "forbids"}},
+      {{"remove"}, 1, {"member", "expected-generation", "expected-membership-generation"}},
+      {{"move"}, 1, {"member", "mount", "expected-generation", "expected-membership-generation"}},
+      {{"replace"},
+       1,
+       {"member", "asset", "expected-generation", "expected-membership-generation",
+        "member-state", "requires", "forbids"}},
+  };
+  for (const CommandShape& shape : shapes) {
+    if (std::find(shape.names.begin(), shape.names.end(), command) != shape.names.end()) {
+      return &shape;
+    }
+  }
+  return nullptr;
+}
+
+// The arguments as UTF-8. On Windows main() receives them in the system code
+// page, which has no form for most letters a label or a path may hold.
+std::vector<std::string> command_line(int argc, char** argv) {
   std::vector<std::string> tokens;
+#if defined(_WIN32)
+  int count = 0;
+  LPWSTR* const wide = CommandLineToArgvW(GetCommandLineW(), &count);
+  if (wide != nullptr) {
+    for (int i = 1; i < count; ++i) {
+      const std::wstring_view text(wide[i]);
+      std::string token;
+      if (!text.empty()) {
+        const int size = WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()),
+                                             nullptr, 0, nullptr, nullptr);
+        token.resize(static_cast<std::size_t>(size));
+        (void)WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()),
+                                  token.data(), size, nullptr, nullptr);
+      }
+      tokens.push_back(std::move(token));
+    }
+    LocalFree(wide);
+    return tokens;
+  }
+#endif
   for (int i = 1; i < argc; ++i) {
     tokens.emplace_back(argv[i]);
   }
+  return tokens;
+}
+
+int run(std::vector<std::string> tokens) {
   if (tokens.empty()) {
     print_usage();
     return kExitUsage;
+  }
+  if (tokens.front() == "--help") {
+    print_usage();
+    return kExitOk;
   }
 
   SplitArguments split = split_arguments(std::move(tokens));
@@ -1204,16 +1442,30 @@ int main(int argc, char** argv) {
   const std::string command = split.command;
   Arguments& args = split.rest;
 
-  if (command == "help" || command == "--help" || command == "-h") {
+  if (command == "help" || command == "-h") {
     print_usage();
     return kExitOk;
   }
 
-  const Status parsed =
-      args.parse(rackregistry::cli::all_option_names(), rackregistry::cli::all_flag_names());
+  const CommandShape* const shape = shape_of(command);
+  if (shape == nullptr) {
+    const int code = finish(Arguments::usage_error("unknown command '" + command + "'"));
+    print_usage();
+    return code;
+  }
+  std::vector<std::string> known = rackregistry::cli::common_option_names();
+  known.insert(known.end(), shape->options.begin(), shape->options.end());
+  const Status parsed = args.parse(known, rackregistry::cli::all_flag_names());
   if (!parsed) {
-    rackregistry::cli::print_error(parsed.error());
-    return kExitUsage;
+    return finish(parsed.error());
+  }
+  if (args.positional().size() > shape->positionals) {
+    return finish(Arguments::usage_error("unexpected argument '" +
+                                         args.positional()[shape->positionals] + "'"));
+  }
+  const Status common = check_common_options(args);
+  if (!common) {
+    return finish(common.error());
   }
 
   if (command == "version") {
@@ -1276,11 +1528,26 @@ int main(int argc, char** argv) {
   if (command == "replace") {
     return command_replace(args);
   }
-  if (command == "takeover") {
-    return command_takeover(args);
-  }
+  return command_takeover(args);
+}
 
-  std::cerr << "error: unknown command '" << command << "'\n";
-  print_usage();
-  return kExitUsage;
+}  // namespace
+
+int main(int argc, char** argv) {
+  int code = kExitRejected;
+  try {
+    code = run(command_line(argc, argv));
+  } catch (const std::exception& error) {
+    return refused(make_error(ErrorCode::IoFailure, error.what(),
+                              ErrorDetail{.operation = "rackctl"}));
+  }
+  std::cout.flush();
+  if (code == kExitOk &&
+      (!std::cout.good() || std::fflush(stdout) != 0 || std::ferror(stdout) != 0)) {
+    return refused(make_error(
+        ErrorCode::IoFailure,
+        "the command was carried out, but its answer could not be written to the output",
+        ErrorDetail{.operation = "rackctl"}));
+  }
+  return code;
 }

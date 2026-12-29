@@ -10,13 +10,16 @@
 // nothing here claims to represent a production facility workload: the shapes
 // are synthetic and the scale is reported with every result.
 
+#include <charconv>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <iostream>
 #include <memory>
 #include <numeric>
+#include <random>
 #include <string>
+#include <system_error>
 #include <vector>
 
 #include "rack_registry/rack_registry.hpp"
@@ -26,6 +29,9 @@ namespace {
 using namespace rackregistry;  // NOLINT(google-build-using-namespace)
 
 constexpr std::uint64_t kBaseTimeNs = 1'800'000'000'000'000'000ull;
+
+// The membership benchmark needs two rack units for every member and two more.
+constexpr std::size_t kMaxBenchMembers = (kMaxRackUnits - 2) / 2;
 
 struct Timing {
   double total_ms = 0.0;
@@ -133,12 +139,12 @@ Shape build_registry(RackRegistry& registry, std::size_t racks, std::size_t memb
 // Benchmarks
 // ---------------------------------------------------------------------------
 
-void bench_occupancy_validation(std::size_t racks, std::size_t members_per_rack) {
+bool bench_occupancy_validation(std::size_t racks, std::size_t members_per_rack) {
   RackRegistry registry;
   const std::uint32_t units = static_cast<std::uint32_t>(members_per_rack / 2 + 1);
   const Shape shape = build_registry(registry, racks, members_per_rack, units);
   if (shape.racks == 0) {
-    return;
+    return false;
   }
 
   // A rejected placement forces the registry to walk the occupancy of the rack,
@@ -150,7 +156,8 @@ void bench_occupancy_validation(std::size_t racks, std::size_t members_per_rack)
     const RackId rack_id = RackId::parse("rack:r" + std::to_string(r)).value();
     const auto view = registry.rack(rack_id);
     if (!view) {
-      continue;
+      std::cerr << "benchmark query failed\n";
+      return false;
     }
     for (int repeat = 0; repeat < 4; ++repeat) {
       InsertMemberRequest insert;
@@ -164,6 +171,7 @@ void bench_occupancy_validation(std::size_t racks, std::size_t members_per_rack)
       const auto receipt = registry.insert_member(insert);
       if (receipt) {
         std::cerr << "benchmark probe unexpectedly succeeded\n";
+        return false;
       }
       ++timing.operations;
     }
@@ -175,16 +183,17 @@ void bench_occupancy_validation(std::size_t racks, std::size_t members_per_rack)
   std::cout << "bench integrity occupancy_registry_digest=" << registry.state_digest().to_hex()
             << " racks=" << registry.rack_count() << " members=" << registry.stats().member_count
             << "\n";
+  return true;
 }
 
-void bench_membership_mutation(std::size_t racks, std::size_t members_per_rack) {
+bool bench_membership_mutation(std::size_t racks, std::size_t members_per_rack) {
   // The setup pass fills the lower half of each rack, so the measured inserts
   // use full rack units above it and every one of them is accepted.
   const std::uint32_t units = static_cast<std::uint32_t>(2 * members_per_rack + 2);
   RackRegistry registry;
   const Shape shape = build_registry(registry, racks, members_per_rack, units);
   if (shape.racks == 0) {
-    return;
+    return false;
   }
 
   Timing timing;
@@ -194,7 +203,8 @@ void bench_membership_mutation(std::size_t racks, std::size_t members_per_rack) 
     const RackId rack_id = RackId::parse("rack:" + body).value();
     const auto view = registry.rack(rack_id);
     if (!view) {
-      continue;
+      std::cerr << "benchmark query failed\n";
+      return false;
     }
     RackGeneration generation = view.value().generation();
     MembershipGeneration membership = view.value().membership_generation();
@@ -216,7 +226,7 @@ void bench_membership_mutation(std::size_t racks, std::size_t members_per_rack) 
       const auto receipt = registry.insert_member(insert);
       if (!receipt) {
         std::cerr << "benchmark insert failed: " << describe(receipt.error()) << "\n";
-        break;
+        return false;
       }
       generation = receipt.value().generation;
       membership = receipt.value().membership_generation;
@@ -230,14 +240,15 @@ void bench_membership_mutation(std::size_t racks, std::size_t members_per_rack) 
   std::cout << "bench integrity membership_registry_digest=" << registry.state_digest().to_hex()
             << " racks=" << registry.rack_count() << " members=" << registry.stats().member_count
             << "\n";
+  return true;
 }
 
-void bench_enumeration(std::size_t racks, std::size_t members_per_rack) {
+bool bench_enumeration(std::size_t racks, std::size_t members_per_rack) {
   RackRegistry registry;
   const std::uint32_t units = static_cast<std::uint32_t>(members_per_rack / 2 + 1);
   const Shape shape = build_registry(registry, racks, members_per_rack, units);
   if (shape.racks == 0) {
-    return;
+    return false;
   }
 
   Timing timing;
@@ -248,7 +259,8 @@ void bench_enumeration(std::size_t racks, std::size_t members_per_rack) {
       const RackId rack_id = RackId::parse("rack:r" + std::to_string(r)).value();
       const auto members = registry.members(rack_id, MemberOrder::MountOrder);
       if (!members) {
-        continue;
+        std::cerr << "benchmark query failed\n";
+        return false;
       }
       observed += members.value().size();
       ++timing.operations;
@@ -259,14 +271,15 @@ void bench_enumeration(std::size_t racks, std::size_t members_per_rack) {
          std::to_string(racks) + " racks x " + std::to_string(members_per_rack) +
              " members x 20 repetitions, mount-ordered");
   std::cout << "bench integrity enumeration_members_observed=" << observed << "\n";
+  return true;
 }
 
-void bench_generation_diff(std::size_t racks, std::size_t members_per_rack) {
+bool bench_generation_diff(std::size_t racks, std::size_t members_per_rack) {
   const std::uint32_t units = static_cast<std::uint32_t>(members_per_rack + 2);
   RackRegistry registry;
   const Shape shape = build_registry(registry, racks, members_per_rack, units);
   if (shape.racks == 0) {
-    return;
+    return false;
   }
 
   Timing timing;
@@ -276,16 +289,19 @@ void bench_generation_diff(std::size_t racks, std::size_t members_per_rack) {
     const RackId rack_id = RackId::parse("rack:r" + std::to_string(r)).value();
     const auto view = registry.rack(rack_id);
     if (!view) {
-      continue;
+      std::cerr << "benchmark query failed\n";
+      return false;
     }
     const std::uint64_t current = view.value().generation().value();
     if (current < 2) {
-      continue;
+      std::cerr << "benchmark query failed\n";
+      return false;
     }
     const auto from = RackGeneration::create(current - 1);
     const auto diff = registry.diff_generations(rack_id, from.value());
     if (!diff) {
-      continue;
+      std::cerr << "benchmark query failed\n";
+      return false;
     }
     changes += diff.value().member_changes.size();
     ++timing.operations;
@@ -295,16 +311,12 @@ void bench_generation_diff(std::size_t racks, std::size_t members_per_rack) {
          std::to_string(racks) + " racks x " + std::to_string(members_per_rack) +
              " members, adjacent retained generations");
   std::cout << "bench integrity generation_diff_member_changes=" << changes << "\n";
+  return true;
 }
 
-void bench_durable_publication(const std::filesystem::path& directory, std::size_t racks,
+bool bench_durable_publication(const std::filesystem::path& directory, std::size_t racks,
                                std::size_t members_per_rack) {
-  std::error_code error;
-  std::filesystem::create_directories(directory, error);
   const std::filesystem::path state_file = directory / "benchmark.rrstate";
-  std::filesystem::remove(state_file, error);
-  std::filesystem::remove(std::filesystem::path(state_file.string() + ".prev"), error);
-  std::filesystem::remove(std::filesystem::path(state_file.string() + ".lock"), error);
 
   StoreOptions options;
   options.path = state_file;
@@ -314,7 +326,7 @@ void bench_durable_publication(const std::filesystem::path& directory, std::size
   auto store = RackStore::open(options);
   if (!store) {
     std::cerr << "benchmark store open failed: " << describe(store.error()) << "\n";
-    return;
+    return false;
   }
 
   const std::uint32_t units = static_cast<std::uint32_t>(members_per_rack + 2);
@@ -335,7 +347,7 @@ void bench_durable_publication(const std::filesystem::path& directory, std::size
     registration_timing.total_ms += watch.milliseconds();
     if (!registered) {
       std::cerr << "benchmark durable register failed: " << describe(registered.error()) << "\n";
-      break;
+      return false;
     }
     ++registration_timing.operations;
     RackGeneration generation = registered.value().generation;
@@ -359,7 +371,7 @@ void bench_durable_publication(const std::filesystem::path& directory, std::size
       insert_timing.total_ms += insert_watch.milliseconds();
       if (!receipt) {
         std::cerr << "benchmark durable insert failed: " << describe(receipt.error()) << "\n";
-        break;
+        return false;
       }
       generation = receipt.value().generation;
       membership = receipt.value().membership_generation;
@@ -378,17 +390,48 @@ void bench_durable_publication(const std::filesystem::path& directory, std::size
     std::cout << "bench integrity durable_state=" << info.value().to_text() << "\n";
   } else {
     std::cerr << "bench integrity durable_state=unreadable: " << describe(info.error()) << "\n";
+    return false;
   }
 
   const auto recovery = store.value()->recovery();
   std::cout << "bench recovery " << recovery.to_text() << "\n";
-  (void)store.value()->close();
-
-  std::filesystem::remove(state_file, error);
-  std::filesystem::remove(std::filesystem::path(state_file.string() + ".prev"), error);
-  std::filesystem::remove(std::filesystem::path(state_file.string() + ".lock"), error);
-  std::filesystem::remove_all(directory, error);
+  return store.value()->close().has_value();
 }
+
+// Runs the durable benchmark in a folder of its own inside `scratch` and removes
+// that folder, never the one the caller named or what is in it.
+bool bench_in_scratch(const std::filesystem::path& scratch, std::size_t racks,
+                      std::size_t members_per_rack) {
+  std::error_code error;
+  const bool scratch_is_new = std::filesystem::create_directories(scratch, error);
+  std::random_device device;
+  const std::filesystem::path directory =
+      scratch / ("run-" + std::to_string(device()) + "-" + std::to_string(device()));
+  if (error || !std::filesystem::create_directory(directory, error)) {
+    std::cerr << "benchmark scratch folder " << directory.string() << " could not be created\n";
+    return false;
+  }
+  const bool measured = bench_durable_publication(directory, racks, members_per_rack);
+  std::filesystem::remove_all(directory, error);
+  if (scratch_is_new) {
+    std::filesystem::remove(scratch, error);
+  }
+  return measured;
+}
+
+// A whole decimal number from 1 to `limit`.
+bool parse_count(const std::string& text, std::size_t limit, std::size_t& value) {
+  const char* const end = text.data() + text.size();
+  const auto result = std::from_chars(text.data(), end, value);
+  return result.ec == std::errc{} && result.ptr == end && value >= 1 && value <= limit;
+}
+
+int usage() {
+  std::cerr << "usage: bench_rack_registry [--racks 1.." << kMaxRacks << "] [--members 1.."
+            << kMaxBenchMembers << "] [--scratch DIR]\n";
+  return 1;
+}
+
 
 }  // namespace
 
@@ -398,12 +441,16 @@ int main(int argc, char** argv) {
   std::filesystem::path scratch;
   for (int i = 1; i < argc; ++i) {
     const std::string token = argv[i];
-    if (token == "--racks" && i + 1 < argc) {
-      racks = static_cast<std::size_t>(std::stoull(argv[++i]));
-    } else if (token == "--members" && i + 1 < argc) {
-      members_per_rack = static_cast<std::size_t>(std::stoull(argv[++i]));
-    } else if (token == "--scratch" && i + 1 < argc) {
-      scratch = argv[++i];
+    const std::string value = i + 1 < argc ? argv[i + 1] : "";
+    if (token == "--racks" && parse_count(value, kMaxRacks, racks)) {
+      ++i;
+    } else if (token == "--members" && parse_count(value, kMaxBenchMembers, members_per_rack)) {
+      ++i;
+    } else if (token == "--scratch" && !value.empty()) {
+      scratch = value;
+      ++i;
+    } else {
+      return usage();
     }
   }
   if (scratch.empty()) {
@@ -415,10 +462,10 @@ int main(int argc, char** argv) {
             << " members_per_rack=" << members_per_rack << " scratch=\"" << scratch.string()
             << "\"\n";
 
-  bench_occupancy_validation(racks, members_per_rack);
-  bench_membership_mutation(racks, members_per_rack);
-  bench_enumeration(racks, members_per_rack);
-  bench_generation_diff(racks, members_per_rack);
-  bench_durable_publication(scratch, racks, members_per_rack);
-  return 0;
+  const bool measured = bench_occupancy_validation(racks, members_per_rack) &&
+                        bench_membership_mutation(racks, members_per_rack) &&
+                        bench_enumeration(racks, members_per_rack) &&
+                        bench_generation_diff(racks, members_per_rack) &&
+                        bench_in_scratch(scratch, racks, members_per_rack);
+  return measured && std::cout.flush().good() ? 0 : 1;
 }

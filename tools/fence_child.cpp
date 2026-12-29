@@ -29,9 +29,12 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdint>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -44,9 +47,32 @@ using namespace rackregistry;  // NOLINT(google-build-using-namespace)
 constexpr int kExitHeld = 3;
 constexpr int kExitFenced = 4;
 
-void write_marker(const std::string& path, const std::string& text) {
-  std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+// The marker takes its place when it is complete, so a parent that sees it can
+// read it.
+bool write_marker(const std::string& path, const std::string& text) {
+  const std::string part = path + ".part";
+  std::ofstream stream(part, std::ios::binary | std::ios::trunc);
   stream << text;
+  stream.close();
+  std::error_code error;
+  if (stream.good()) {
+    std::filesystem::rename(part, path, error);
+    if (!error) {
+      return true;
+    }
+  }
+  std::cerr << "cannot write the marker " << path << "\n";
+  return false;
+}
+
+// "held" is the answer to a live writer only; any other refusal is an error.
+int not_opened(const RackError& error) {
+  if (error.code == ErrorCode::WriterLockHeld) {
+    std::cout << "held " << code_name(error.code) << std::endl;
+    return kExitHeld;
+  }
+  rackregistry::cli::print_error(error);
+  return 2;
 }
 
 bool marker_exists(const std::string& path) {
@@ -107,7 +133,9 @@ int command_hold(const std::vector<std::string>& rest) {
     rackregistry::cli::print_error(store.error());
     return 2;
   }
-  write_marker(rest[2], std::to_string(store.value()->epoch().value()));
+  if (!write_marker(rest[2], std::to_string(store.value()->epoch().value()))) {
+    return 1;
+  }
   std::cout << "holding epoch " << store.value()->epoch().value() << std::endl;
   // Block until the parent removes the hold file, which lets a test either
   // release this holder cleanly or terminate it while it still owns authority.
@@ -124,8 +152,7 @@ int command_try_open(const std::vector<std::string>& rest) {
   }
   auto store = open_writer(rest[0], rest[1]);
   if (!store) {
-    std::cout << "held " << code_name(store.error().code) << std::endl;
-    return kExitHeld;
+    return not_opened(store.error());
   }
   std::cout << "acquired " << store.value()->epoch().value() << std::endl;
   (void)store.value()->close();
@@ -138,8 +165,7 @@ int command_mutate(const std::vector<std::string>& rest) {
   }
   auto store = open_writer(rest[0], rest[1]);
   if (!store) {
-    std::cout << "held " << code_name(store.error().code) << std::endl;
-    return kExitHeld;
+    return not_opened(store.error());
   }
   const auto generation = rackregistry::cli::parse_u64(rest[4], "generation");
   const auto membership = rackregistry::cli::parse_u64(rest[5], "membership-generation");
@@ -150,7 +176,9 @@ int command_mutate(const std::vector<std::string>& rest) {
     rackregistry::cli::print_error(receipt.error());
     return 2;
   }
-  write_marker(rest[6], receipt.value().state_digest.to_hex());
+  if (!write_marker(rest[6], receipt.value().state_digest.to_hex())) {
+    return 1;
+  }
   std::cout << receipt.value().to_text() << std::endl;
   (void)store.value()->close();
   return 0;
@@ -162,10 +190,11 @@ int command_wait_mutate(const std::vector<std::string>& rest) {
   }
   auto store = open_writer(rest[0], rest[1]);
   if (!store) {
-    std::cout << "held " << code_name(store.error().code) << std::endl;
-    return kExitHeld;
+    return not_opened(store.error());
   }
-  write_marker(rest[7], "ready:" + std::to_string(store.value()->epoch().value()));
+  if (!write_marker(rest[7], "ready:" + std::to_string(store.value()->epoch().value()))) {
+    return 1;
+  }
   while (!marker_exists(rest[2])) {
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
   }
@@ -175,10 +204,16 @@ int command_wait_mutate(const std::vector<std::string>& rest) {
       store.value()->insert_member(make_insert(rest[3], rest[4], generation.value_or(1),
                                                membership.value_or(0)));
   if (!receipt) {
+    if (receipt.error().code != ErrorCode::StaleWriterFenced) {
+      rackregistry::cli::print_error(receipt.error());
+      return 2;
+    }
     std::cout << "fenced " << code_name(receipt.error().code) << std::endl;
     return kExitFenced;
   }
-  write_marker(rest[7], receipt.value().state_digest.to_hex());
+  if (!write_marker(rest[7], receipt.value().state_digest.to_hex())) {
+    return 1;
+  }
   std::cout << "published" << std::endl;
   (void)store.value()->close();
   return 0;

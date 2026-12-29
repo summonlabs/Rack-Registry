@@ -62,15 +62,26 @@ int run_all(std::string_view filter) {
 
 int main(int argc, char** argv) {
   std::string filter;
+  std::string only_case;
   for (int i = 1; i < argc; ++i) {
     const std::string token = argv[i];
     if (token == "--filter" && i + 1 < argc) {
       filter = argv[++i];
+    } else if (token == "--case" && i + 1 < argc) {
+      only_case = argv[++i];
     } else if (token == "--list") {
       for (const rrtest::TestCase& test : rrtest::registry()) {
         std::cout << test.name << "\n";
       }
       return 0;
+    }
+  }
+  if (!only_case.empty()) {
+    std::erase_if(rrtest::registry(),
+                  [&](const rrtest::TestCase& test) { return test.name != only_case; });
+    if (rrtest::registry().empty()) {
+      std::cout << "no such case: " << only_case << "\n";
+      return 2;
     }
   }
   return rrtest::run_all(filter) == 0 ? 0 : 1;

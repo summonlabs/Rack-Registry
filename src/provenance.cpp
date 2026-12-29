@@ -82,6 +82,15 @@ Status validate_provenance(const ProvenanceRecord& provenance) {
                       "provenance must name the actor that requested the mutation",
                       ErrorDetail{.operation = "provenance"});
   }
+  if (provenance.source_reference.has_value() && provenance.source_reference->empty()) {
+    // An empty reference has no stored form; an unknown one is left out.
+    return make_error(ErrorCode::EmptyValue, "a source reference that is given must not be empty",
+                      ErrorDetail{.operation = "provenance"});
+  }
+  const auto source = provenance_source_from_value(static_cast<std::uint8_t>(provenance.source));
+  if (!source) {
+    return source.error();
+  }
   return Status{};
 }
 

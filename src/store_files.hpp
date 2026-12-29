@@ -18,6 +18,34 @@
 namespace rackregistry {
 namespace internal {
 
+// The path as UTF-8 text, for messages and reports. path::string() throws on
+// Windows for a name outside the system code page.
+[[nodiscard]] std::string path_text(const std::filesystem::path& path);
+
+// Keeps every other process and thread out of the short steps that read the
+// writer lock of a store and then act on what they read. It is a file
+// "<path>.lock.guard" (POSIX: an advisory lock on the directory) that exists
+// only while it is held, and the operating system releases it when a process
+// dies. It is never held between two calls of a store.
+class LockGuard {
+ public:
+  explicit LockGuard(const std::filesystem::path& path) noexcept;
+  ~LockGuard();
+  LockGuard(const LockGuard&) = delete;
+  LockGuard& operator=(const LockGuard&) = delete;
+
+  // False when another holder did not let go within about ten seconds.
+  [[nodiscard]] bool held() const noexcept { return held_; }
+
+ private:
+  bool held_ = false;
+#if defined(_WIN32)
+  void* handle_ = nullptr;
+#else
+  int descriptor_ = -1;
+#endif
+};
+
 // Reads a whole file. The declared size of the file is checked against
 // `max_bytes` before any buffer is reserved.
 [[nodiscard]] Result<std::vector<std::uint8_t>> read_file(const std::filesystem::path& path,
@@ -59,9 +87,10 @@ void sync_directory(const std::filesystem::path& path) noexcept;
 [[nodiscard]] bool file_exists(const std::filesystem::path& path) noexcept;
 [[nodiscard]] std::optional<std::uint64_t> file_size(const std::filesystem::path& path) noexcept;
 
-// Names in `directory` that begin with `prefix`, in ascending byte order.
+// Entries of `directory` whose names begin with `prefix`, in ascending byte
+// order.
 [[nodiscard]] std::vector<std::filesystem::path> list_directory_matching(
-    const std::filesystem::path& directory, const std::string& prefix);
+    const std::filesystem::path& directory, const std::filesystem::path& prefix);
 
 [[nodiscard]] std::uint64_t current_process_id() noexcept;
 
@@ -72,7 +101,8 @@ void sync_directory(const std::filesystem::path& path) noexcept;
 [[nodiscard]] std::optional<std::uint64_t> process_start_marker(std::uint64_t pid) noexcept;
 
 // True when a process with this identifier is running and, when a start marker
-// is known, was started at that marker.
+// is known, was started at that marker. A process this one may not look at is
+// running.
 [[nodiscard]] bool process_is_alive(std::uint64_t pid,
                                     const std::optional<std::uint64_t>& start_marker) noexcept;
 

@@ -3,7 +3,9 @@
 include(CMakeFindDependencyMacro)
 
 # Rack Registry has no third-party dependencies: it is C++20 standard library
-# only. A consumer therefore needs nothing beyond the imported target below.
+# only. A consumer therefore needs nothing beyond the imported target below and
+# the thread library of the platform.
+find_dependency(Threads)
 include("${CMAKE_CURRENT_LIST_DIR}/RackRegistryTargets.cmake")
 
 check_required_components(RackRegistry)

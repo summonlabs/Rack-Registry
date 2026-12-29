@@ -7,7 +7,9 @@
 // transactionally, close it, reopen it, verify that the authoritative
 // generation survived, and diff the current generation against the retained
 // previous one. The store path is taken from the command line so the example
-// never writes into the source tree by accident.
+// never writes into the source tree by accident. Every mutation carries a
+// request identity, so a second run over the same file is answered from the
+// idempotency table instead of being refused.
 
 #include <cstdio>
 #include <filesystem>
@@ -65,6 +67,7 @@ int main(int argc, char** argv) {
     registration.structure.profile.provides =
         TraitSet::parse("power.ac.208v,rail.depth.800mm").value();
     registration.identity.provenance = system_provenance(1);
+    registration.identity.request_id = RequestId::parse("example-durable-1").value();
 
     const auto registered = store.value()->register_rack(registration);
     if (!registered) {
@@ -82,6 +85,7 @@ int main(int argc, char** argv) {
     insert.mount = MountSpan::full_units(RackUnitRange::inclusive(1, 2).value()).value();
     insert.requirements.required = TraitSet::parse("power.ac.208v").value();
     insert.identity.provenance = system_provenance(2);
+    insert.identity.request_id = RequestId::parse("example-durable-2").value();
 
     const auto published = store.value()->insert_member(insert);
     if (!published) {
@@ -120,6 +124,7 @@ int main(int argc, char** argv) {
     move.member_id = RackMemberId::parse("rm:durable-01").value();
     move.target_mount = MountSpan::full_units(RackUnitRange::inclusive(3, 4).value()).value();
     move.identity.provenance = system_provenance(3);
+    move.identity.request_id = RequestId::parse("example-durable-3").value();
     const auto moved = store.value()->move_member(move);
     if (!moved) {
       std::cerr << "move rejected: " << describe(moved.error()) << "\n";
@@ -128,9 +133,11 @@ int main(int argc, char** argv) {
     std::cout << "published: " << moved.value().to_text() << "\n";
 
     const auto diff = store.value()->diff_with_previous();
-    if (diff) {
-      std::cout << "diff against previous publication:\n  " << diff.value().to_text() << "\n";
+    if (!diff) {
+      std::cerr << "diff failed: " << describe(diff.error()) << "\n";
+      return 1;
     }
+    std::cout << "diff against previous publication:\n  " << diff.value().to_text() << "\n";
 
     // 4. A read-only store can be opened while a writer owns the store, and it
     //    refuses mutation.
@@ -146,6 +153,10 @@ int main(int argc, char** argv) {
               << " holds_authority=" << (reader.value()->holds_writer_authority() ? "yes" : "no")
               << "\n";
     const auto refused = reader.value()->register_rack(RegisterRackRequest{});
+    if (refused) {
+      std::cerr << "a read-only store accepted a mutation\n";
+      return 1;
+    }
     std::cout << "read-only mutation rejected: " << code_name(refused.error().code) << "\n";
   }
 

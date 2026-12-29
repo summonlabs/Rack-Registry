@@ -104,7 +104,11 @@ CrashOutcome crash_at(const std::filesystem::path& state_file, WriteStage stage,
   }
   const rrtest::ProcessResult result =
       rrtest::run_process(rrtest::helper_executable(kCrashChild), arguments);
-  outcome.crashed = result.started && result.exit_code != 0;
+  // A child that was refused ends with an error as well, and proves nothing.
+  outcome.crashed =
+      result.started && result.exit_code != 0 &&
+      result.standard_output.find("crashing at " + std::string(write_stage_name(stage))) !=
+          std::string::npos;
   outcome.exit_code = result.exit_code;
   outcome.output = result.standard_output;
   outcome.error = result.standard_error;

@@ -67,7 +67,7 @@ include/rack_registry/   public API (19 headers, all installed)
 src/                     implementation and the internal file/codec layer
 tools/                   rackctl and the two process-level proof harnesses
 examples/                three programs that use only the public API
-tests/                   nine suites plus an independent downstream consumer
+tests/                   twenty-two suites plus an independent downstream consumer
 benchmarks/              completed-work benchmarks
 ```
 
@@ -291,7 +291,8 @@ counter or re-admits stale authority.
 | --- | --- |
 | No state file | Empty store, epoch 1, sequence 0 |
 | Current file verifies | `loaded_current`; the generation is authoritative |
-| Current file missing/corrupt, retained file verifies | `loaded_previous`; the corrupt file is left untouched for the operator |
+| Current file missing/corrupt, retained file verifies | `loaded_previous`; the corrupt file is left untouched for the operator, and the next publication keeps it as `<path>.rejected` |
+| Current file cannot be read at the moment, or a newer format wrote it | Open fails with `io_failure` or `unsupported_format_version`; an older generation never stands in for it |
 | No generation verifies | Open fails with the rejection that explains why; no empty store is substituted |
 
 A corrupt current generation is never rewritten behind the operator's back, and
@@ -348,16 +349,13 @@ The concurrency model was audited by inspecting call paths, not only by testing:
 * shutdown takes the same mutex as a mutation, so it cannot deadlock against
   one, and it leaves no temporary file or lock record behind.
 
-Known residual window, stated rather than hidden: releasing writer authority is
-a verify-then-replace. If an operator forces a takeover in the microsecond
-between another process verifying that it still owns the lock and replacing it,
-the newer lock record can be overwritten. The consequence is bounded and fails
-closed — the affected writer's next publication re-checks authority, finds a
-lock that is not its own, and is refused with `stale_writer_fenced`. No
-generation can be torn, and no two writers can publish different generations
-concurrently. Closing that window completely would require an operating-system
-advisory lock, which would also remove the ability to adopt a dead writer's
-authority or to fence a live one; that trade was made deliberately.
+The steps that read the lock record and then act on it (acquisition, takeover,
+the re-check with the atomic replace, release) are serialized between processes
+by a guard: a file `<path>.lock.guard`, on POSIX an advisory lock on the
+directory. It is held for one step only and the operating system drops it when a
+process dies, so a dead writer's authority can still be adopted and a live writer
+can still be fenced. A writer loads the state after it has taken authority, so it
+always builds on the last generation its predecessor published.
 
 ---
 
@@ -376,7 +374,7 @@ reused:
 | 600–699 | Compatibility | `compatibility_unsatisfied` |
 | 700–799 | Persistence | `integrity_check_failed`, `unsupported_format_version`, `truncated_state` |
 | 800–899 | Limits | `limit_exceeded`, `snapshot_invalid` |
-| 900–999 | Writer | `writer_lock_held`, `invalid_writer_lock`, `read_only_store` |
+| 900–999 | Writer | `writer_lock_held`, `writer_lock_invalid`, `read_only_store` |
 
 `code_name()` gives a stable identifier, `explain()` gives one sentence
 independent of any occurrence, `describe()` renders a rejection with its
@@ -513,9 +511,9 @@ none is simulated. Benchmarks are synthetic and labelled as such.
 
 | Configuration | Result |
 | --- | --- |
-| Release, `/W4 /WX /permissive-` | Clean build, 9/9 suites pass |
-| Debug, `/W4 /WX /permissive-` | Clean build, 9/9 suites pass |
-| RelWithDebInfo with AddressSanitizer (`/fsanitize=address`) | Clean build, 9/9 suites pass |
+| Release, `/W4 /WX /permissive-` | Clean build, 22/22 suites pass |
+| Debug, `/W4 /WX /permissive-` | Clean build, 22/22 suites pass |
+| RelWithDebInfo with AddressSanitizer (`/fsanitize=address`) | Clean build, 22/22 suites pass |
 
 Zero first-party warnings in every configuration; warnings are errors, so a
 warning cannot be ignored. UndefinedBehaviorSanitizer is not available on MSVC,
@@ -534,6 +532,7 @@ so it was not run and is not claimed.
 | `test_concurrency` | Concurrent readers against a writer, precondition-serialized mutators with exact accounting, concurrent store queries, shutdown with work in flight |
 | `test_crash_recovery` | A real child process aborted at each named durable step; the parent reopens and proves the previous generation is byte-identical, and that a crash during a multi-record occupancy update applies all or nothing |
 | `test_multiprocess` | A live holder excluding a second process, authority released when a holder is killed, operator fencing stopping a live writer from publishing, two processes racing with exactly one winner, sequential writers accumulating state |
+| `test_contract_*` | Thirteen suites that hold the promises of this document against the public API and `rackctl`: files, store, recovery, format, codec, registry, replay, mount, values, snapshot, diff, tool and process |
 
 The randomized suites print their seeds. The crash and fencing suites start real
 operating-system processes through `rr_crash_child` and `rr_fence_child`; those
@@ -590,9 +589,6 @@ That is the cost of the durability guarantee, measured rather than estimated.
 * **The state file is one generation, not a log.** Publication is a full
   rewrite; the durability cost is therefore proportional to state size, as the
   benchmarks show.
-* **Residual writer-release window.** Documented in section 7: an operator
-  force-takeover that races another process's release can overwrite the newer
-  lock record. The failure mode is fail-closed, not corruption.
 * **No sanitizer other than AddressSanitizer was run.** MSVC does not provide
   UndefinedBehaviorSanitizer, so undefined-behaviour checking on this platform
   rests on the compiler, the invariant tests and the adversarial suite.

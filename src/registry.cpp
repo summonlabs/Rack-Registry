@@ -6,8 +6,12 @@
 #include "rack_registry/registry.hpp"
 
 #include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include <string>
 #include <utility>
@@ -27,6 +31,9 @@ constexpr std::string_view kRequestDigestDomain = "rack-registry.request.v1";
 struct RackEntry {
   RackRecord record{};
   std::vector<RackRecord> history{};
+  // The generation that left the ring last. It is not retained for comparison;
+  // it returns to the ring when the mutation that displaced it is taken back.
+  std::optional<RackRecord> displaced{};
 };
 
 struct ReplayLookup {
@@ -39,12 +46,46 @@ std::string rack_id_text(const RackId& rack_id) {
   return rack_id.empty() ? std::string("<none>") : rack_id.text();
 }
 
+// The eviction counts are part of the state and can be restored at any value;
+// at the end of the range they stay there instead of starting again at zero.
+void count_eviction(std::uint64_t& dropped) {
+  if (dropped != std::numeric_limits<std::uint64_t>::max()) {
+    ++dropped;
+  }
+}
+
+// The same rejection, naming the operation and the rack it was meant for.
+RackError in_context(const RackError& error, std::string_view operation,
+                     const std::string& subject) {
+  RackError result = error;
+  result.detail.operation = std::string(operation);
+  result.detail.subject = subject;
+  return result;
+}
+
+// The part every mutation carries: an actor to attribute the change to, and a
+// request identity that can be stored and recognised again. Absence of a
+// request identity is std::nullopt; an empty one would be recorded under a name
+// no state file may hold.
+Status check_identity(const MutationIdentity& identity, std::string_view operation,
+                      const std::string& subject) {
+  const Status provenance = validate_provenance(identity.provenance);
+  if (!provenance) {
+    return in_context(provenance.error(), operation, subject);
+  }
+  if (identity.request_id.has_value() && identity.request_id->empty()) {
+    return make_error(ErrorCode::EmptyValue, "a request identity must not be empty",
+                      ErrorDetail{.operation = std::string(operation), .subject = subject});
+  }
+  return Status{};
+}
+
 void append_provenance(std::vector<ProvenanceRecord>& trail, std::uint64_t& dropped,
                        const ProvenanceRecord& provenance, std::size_t bound) {
   trail.push_back(provenance);
   while (trail.size() > bound) {
     trail.erase(trail.begin());
-    ++dropped;
+    count_eviction(dropped);
   }
 }
 
@@ -91,6 +132,17 @@ StateDigest request_content_digest(OperationKind operation, const RackId& rack_i
   return StateDigest::domain(kRequestDigestDomain, std::move(writer).take());
 }
 
+// The digest the rack had at `generation`, taken from the generation evidence.
+// Once that evidence has left its ring only the current digest is known.
+StateDigest digest_of_generation(const RackRecord& record, RackGeneration generation) {
+  for (const GenerationEvidence& evidence : record.generation_evidence) {
+    if (evidence.generation == generation) {
+      return evidence.state_digest;
+    }
+  }
+  return internal::rack_record_digest(record);
+}
+
 ReplayLookup lookup_replay(const RackRecord& record, const std::optional<RequestId>& request_id,
                            const StateDigest& content) {
   ReplayLookup lookup;
@@ -115,7 +167,7 @@ ReplayLookup lookup_replay(const RackRecord& record, const std::optional<Request
     lookup.receipt.revision = entry.revision;
     lookup.receipt.membership_generation = entry.membership_generation;
     lookup.receipt.replayed = true;
-    lookup.receipt.state_digest = internal::rack_record_digest(record);
+    lookup.receipt.state_digest = digest_of_generation(record, entry.generation);
     return lookup;
   }
   return lookup;
@@ -140,14 +192,48 @@ void remember_request(RackRecord& record, const std::optional<RequestId>& reques
   record.idempotency.push_back(std::move(entry));
   while (record.idempotency.size() > kMaxIdempotencyRecordsPerRack) {
     record.idempotency.erase(record.idempotency.begin());
-    ++record.idempotency_dropped;
+    count_eviction(record.idempotency_dropped);
   }
+}
+
+std::vector<std::string> unmet_traits(const CompatibilityReport& report) {
+  std::vector<std::string> items;
+  for (const Trait& trait : report.missing) {
+    items.push_back("missing:" + trait.text());
+  }
+  for (const Trait& trait : report.forbidden_present) {
+    items.push_back("forbidden:" + trait.text());
+  }
+  return items;
 }
 
 void push_history(RackEntry& entry) {
   entry.history.push_back(entry.record);
   while (entry.history.size() > kMaxRetainedGenerationsPerRack) {
+    entry.displaced = std::move(entry.history.front());
     entry.history.erase(entry.history.begin());
+  }
+}
+
+// Puts back the generations that `current` retained before `entry.record`. They
+// belong to the restored rack only when that exact record is the current one or
+// one of the retained ones; any other record has a past this registry never saw.
+void keep_earlier_generations(RackEntry& entry, const RackEntry& current) {
+  if (current.record == entry.record) {
+    entry.history = current.history;
+    entry.displaced = current.displaced;
+    return;
+  }
+  for (std::size_t i = 0; i < current.history.size(); ++i) {
+    if (!(current.history[i] == entry.record)) {
+      continue;
+    }
+    if (current.displaced.has_value()) {
+      entry.history.push_back(*current.displaced);
+    }
+    entry.history.insert(entry.history.end(), current.history.begin(),
+                         current.history.begin() + static_cast<std::ptrdiff_t>(i));
+    return;
   }
 }
 
@@ -196,6 +282,11 @@ Result<const RackEntry*> find_entry(const std::map<RackId, RackEntry>& racks,
 }  // namespace
 
 struct RackRegistry::Impl {
+  // Some thread libraries set a shared mutex up when it is first locked, and
+  // several first users at once can then all hold it. One lock taken here, before
+  // any other thread can know the registry, makes that impossible.
+  Impl() { const std::unique_lock first_use(mutex); }
+
   mutable std::shared_mutex mutex{};
   std::map<RackId, RackEntry> racks{};
   std::vector<RejectionRecord> rejections{};
@@ -280,9 +371,10 @@ Result<MutationReceipt> RackRegistry::register_rack(const RegisterRackRequest& r
     return error;
   };
 
-  const Status provenance = validate_provenance(request.identity.provenance);
-  if (!provenance) {
-    return reject(provenance.error());
+  const Status identity =
+      check_identity(request.identity, "register_rack", rack_id_text(request.structure.id));
+  if (!identity) {
+    return reject(identity.error());
   }
   if (request.structure.id.empty()) {
     return reject(make_error(ErrorCode::EmptyValue, "a rack must be registered with an identity",
@@ -331,9 +423,7 @@ Result<MutationReceipt> RackRegistry::register_rack(const RegisterRackRequest& r
 
   const Status structure = validate_structure(request.structure);
   if (!structure) {
-    return reject(make_error(structure.error().code, structure.error().message,
-                             ErrorDetail{.operation = "register_rack",
-                                         .subject = request.structure.id.text()}));
+    return reject(in_context(structure.error(), "register_rack", request.structure.id.text()));
   }
 
   RackEntry entry;
@@ -361,9 +451,10 @@ Result<MutationReceipt> RackRegistry::set_rack_structure(const SetRackStructureR
     return error;
   };
 
-  const Status provenance = validate_provenance(request.identity.provenance);
-  if (!provenance) {
-    return reject(provenance.error());
+  const Status identity =
+      check_identity(request.identity, "set_rack_structure", rack_id_text(request.rack_id));
+  if (!identity) {
+    return reject(identity.error());
   }
   const auto found = impl_->racks.find(request.rack_id);
   if (found == impl_->racks.end()) {
@@ -394,7 +485,8 @@ Result<MutationReceipt> RackRegistry::set_rack_structure(const SetRackStructureR
                              "request identity " + request.identity.request_id->text() +
                                  " was already used with different content",
                              ErrorDetail{.operation = "set_rack_structure",
-                                         .subject = rack_id_text(request.rack_id)}));
+                                         .subject = rack_id_text(request.rack_id),
+                                         .related = request.identity.request_id->text()}));
   }
   if (replay.found) {
     return replay.receipt;
@@ -410,7 +502,14 @@ Result<MutationReceipt> RackRegistry::set_rack_structure(const SetRackStructureR
                     .expected = request.precondition.expected_generation.value(),
                     .actual = found->second.record.generation.value()}));
   }
-  if (!permits_structural_mutation(found->second.record.lifecycle)) {
+  const RackStructure& present = found->second.record.structure;
+  const bool only_domains_change =
+      request.unit_count == present.unit_count && request.profile == present.profile &&
+      request.label == present.label &&
+      !(request.power_domains == present.power_domains &&
+        request.cooling_domains == present.cooling_domains);
+  if (!permits_structural_mutation(found->second.record.lifecycle) &&
+      !(only_domains_change && permits_domain_mutation(found->second.record.lifecycle))) {
     return reject(make_error(ErrorCode::LifecycleMutationForbidden,
                              "rack lifecycle state " +
                                  std::string(lifecycle_state_name(found->second.record.lifecycle)) +
@@ -429,9 +528,8 @@ Result<MutationReceipt> RackRegistry::set_rack_structure(const SetRackStructureR
   candidate.label = request.label;
   const Status structure = validate_structure(candidate);
   if (!structure) {
-    return reject(make_error(structure.error().code, structure.error().message,
-                             ErrorDetail{.operation = "set_rack_structure",
-                                         .subject = rack_id_text(request.rack_id)}));
+    return reject(
+        in_context(structure.error(), "set_rack_structure", rack_id_text(request.rack_id)));
   }
 
   // Every existing member must still fit inside the new extent and must still
@@ -465,10 +563,11 @@ Result<MutationReceipt> RackRegistry::set_rack_structure(const SetRackStructureR
                                    report.to_text(),
                                ErrorDetail{.operation = "set_rack_structure",
                                            .subject = rack_id_text(request.rack_id),
-                                           .related = member_id.text()}));
+                                           .related = member_id.text(),
+                                           .items = unmet_traits(report)}));
     }
   }
-  if (found->second.record.generation.is_max()) {
+  if (found->second.record.generation.is_max() || found->second.record.revision.is_max()) {
     return reject(make_error(ErrorCode::LimitExceeded,
                              "rack generation counter is exhausted and cannot be advanced",
                              ErrorDetail{.operation = "set_rack_structure",
@@ -500,9 +599,10 @@ Result<MutationReceipt> RackRegistry::transition_lifecycle(
     return error;
   };
 
-  const Status provenance = validate_provenance(request.identity.provenance);
-  if (!provenance) {
-    return reject(provenance.error());
+  const Status identity =
+      check_identity(request.identity, "transition_lifecycle", rack_id_text(request.rack_id));
+  if (!identity) {
+    return reject(identity.error());
   }
   const auto found = impl_->racks.find(request.rack_id);
   if (found == impl_->racks.end()) {
@@ -524,7 +624,8 @@ Result<MutationReceipt> RackRegistry::transition_lifecycle(
                              "request identity " + request.identity.request_id->text() +
                                  " was already used with different content",
                              ErrorDetail{.operation = "transition_lifecycle",
-                                         .subject = rack_id_text(request.rack_id)}));
+                                         .subject = rack_id_text(request.rack_id),
+                                         .related = request.identity.request_id->text()}));
   }
   if (replay.found) {
     return replay.receipt;
@@ -596,9 +697,10 @@ Result<MutationReceipt> RackRegistry::insert_member(const InsertMemberRequest& r
     return error;
   };
 
-  const Status provenance = validate_provenance(request.identity.provenance);
-  if (!provenance) {
-    return reject(provenance.error());
+  const Status identity =
+      check_identity(request.identity, "insert_member", rack_id_text(request.rack_id));
+  if (!identity) {
+    return reject(identity.error());
   }
   const auto found = impl_->racks.find(request.rack_id);
   if (found == impl_->racks.end()) {
@@ -625,7 +727,8 @@ Result<MutationReceipt> RackRegistry::insert_member(const InsertMemberRequest& r
                              "request identity " + request.identity.request_id->text() +
                                  " was already used with different content",
                              ErrorDetail{.operation = "insert_member",
-                                         .subject = rack_id_text(request.rack_id)}));
+                                         .subject = rack_id_text(request.rack_id),
+                                         .related = request.identity.request_id->text()}));
   }
   if (replay.found) {
     return replay.receipt;
@@ -675,6 +778,10 @@ Result<MutationReceipt> RackRegistry::insert_member(const InsertMemberRequest& r
                                          .subject = rack_id_text(request.rack_id),
                                          .related = request.member_id.text()}));
   }
+  if (const auto state = membership_state_from_value(static_cast<std::uint8_t>(request.state));
+      !state) {
+    return reject(in_context(state.error(), "insert_member", rack_id_text(request.rack_id)));
+  }
   if (found->second.record.has_member(request.member_id)) {
     return reject(make_error(ErrorCode::DuplicateMemberId,
                              "member " + request.member_id.text() + " already exists in rack " +
@@ -717,13 +824,6 @@ Result<MutationReceipt> RackRegistry::insert_member(const InsertMemberRequest& r
   const CompatibilityReport report =
       rackregistry::evaluate_compatibility(found->second.record.structure.profile, request.requirements);
   if (!report.compatible) {
-    std::vector<std::string> items;
-    for (const Trait& trait : report.missing) {
-      items.push_back("missing:" + trait.text());
-    }
-    for (const Trait& trait : report.forbidden_present) {
-      items.push_back("forbidden:" + trait.text());
-    }
     return reject(make_error(ErrorCode::CompatibilityUnsatisfied,
                              "member " + request.member_id.text() + " is incompatible with profile " +
                                  found->second.record.structure.profile.id.text() + ": " +
@@ -731,7 +831,7 @@ Result<MutationReceipt> RackRegistry::insert_member(const InsertMemberRequest& r
                              ErrorDetail{.operation = "insert_member",
                                          .subject = rack_id_text(request.rack_id),
                                          .related = request.member_id.text(),
-                                         .items = items}));
+                                         .items = unmet_traits(report)}));
   }
   const auto conflict = internal::find_occupancy_conflict(
       found->second.record.structure, found->second.record.members, request.mount, nullptr,
@@ -782,9 +882,10 @@ Result<MutationReceipt> RackRegistry::remove_member(const RemoveMemberRequest& r
     return error;
   };
 
-  const Status provenance = validate_provenance(request.identity.provenance);
-  if (!provenance) {
-    return reject(provenance.error());
+  const Status identity =
+      check_identity(request.identity, "remove_member", rack_id_text(request.rack_id));
+  if (!identity) {
+    return reject(identity.error());
   }
   const auto found = impl_->racks.find(request.rack_id);
   if (found == impl_->racks.end()) {
@@ -806,7 +907,8 @@ Result<MutationReceipt> RackRegistry::remove_member(const RemoveMemberRequest& r
                              "request identity " + request.identity.request_id->text() +
                                  " was already used with different content",
                              ErrorDetail{.operation = "remove_member",
-                                         .subject = rack_id_text(request.rack_id)}));
+                                         .subject = rack_id_text(request.rack_id),
+                                         .related = request.identity.request_id->text()}));
   }
   if (replay.found) {
     return replay.receipt;
@@ -885,9 +987,10 @@ Result<MutationReceipt> RackRegistry::move_member(const MoveMemberRequest& reque
     return error;
   };
 
-  const Status provenance = validate_provenance(request.identity.provenance);
-  if (!provenance) {
-    return reject(provenance.error());
+  const Status identity =
+      check_identity(request.identity, "move_member", rack_id_text(request.rack_id));
+  if (!identity) {
+    return reject(identity.error());
   }
   const auto found = impl_->racks.find(request.rack_id);
   if (found == impl_->racks.end()) {
@@ -910,7 +1013,8 @@ Result<MutationReceipt> RackRegistry::move_member(const MoveMemberRequest& reque
                              "request identity " + request.identity.request_id->text() +
                                  " was already used with different content",
                              ErrorDetail{.operation = "move_member",
-                                         .subject = rack_id_text(request.rack_id)}));
+                                         .subject = rack_id_text(request.rack_id),
+                                         .related = request.identity.request_id->text()}));
   }
   if (replay.found) {
     return replay.receipt;
@@ -988,8 +1092,10 @@ Result<MutationReceipt> RackRegistry::move_member(const MoveMemberRequest& reque
   entry.record.generation = entry.record.generation.next();
   entry.record.membership_generation = entry.record.membership_generation.next();
   MemberRecord& target = entry.record.members.at(request.member_id);
-  target.mount = request.target_mount;
-  target.mount_generation = entry.record.generation;
+  if (!target.mount.equals(request.target_mount)) {
+    target.mount = request.target_mount;
+    target.mount_generation = entry.record.generation;
+  }
   append_provenance(target.provenance, target.provenance_dropped, request.identity.provenance,
                     kMaxProvenanceRecordsPerMember);
   append_provenance(entry.record.provenance, entry.record.provenance_dropped,
@@ -1011,9 +1117,10 @@ Result<MutationReceipt> RackRegistry::replace_member(const ReplaceMemberRequest&
     return error;
   };
 
-  const Status provenance = validate_provenance(request.identity.provenance);
-  if (!provenance) {
-    return reject(provenance.error());
+  const Status identity =
+      check_identity(request.identity, "replace_member", rack_id_text(request.rack_id));
+  if (!identity) {
+    return reject(identity.error());
   }
   const auto found = impl_->racks.find(request.rack_id);
   if (found == impl_->racks.end()) {
@@ -1039,7 +1146,8 @@ Result<MutationReceipt> RackRegistry::replace_member(const ReplaceMemberRequest&
                              "request identity " + request.identity.request_id->text() +
                                  " was already used with different content",
                              ErrorDetail{.operation = "replace_member",
-                                         .subject = rack_id_text(request.rack_id)}));
+                                         .subject = rack_id_text(request.rack_id),
+                                         .related = request.identity.request_id->text()}));
   }
   if (replay.found) {
     return replay.receipt;
@@ -1093,6 +1201,10 @@ Result<MutationReceipt> RackRegistry::replace_member(const ReplaceMemberRequest&
                                          .subject = rack_id_text(request.rack_id),
                                          .related = request.member_id.text()}));
   }
+  if (const auto state = membership_state_from_value(static_cast<std::uint8_t>(request.target_state));
+      !state) {
+    return reject(in_context(state.error(), "replace_member", rack_id_text(request.rack_id)));
+  }
   if (member->second.asset_id == request.replacement_asset) {
     return reject(make_error(ErrorCode::DuplicateAssetPlacement,
                              "asset " + request.replacement_asset.text() +
@@ -1122,13 +1234,6 @@ Result<MutationReceipt> RackRegistry::replace_member(const ReplaceMemberRequest&
   const CompatibilityReport report =
       rackregistry::evaluate_compatibility(found->second.record.structure.profile, request.requirements);
   if (!report.compatible) {
-    std::vector<std::string> items;
-    for (const Trait& trait : report.missing) {
-      items.push_back("missing:" + trait.text());
-    }
-    for (const Trait& trait : report.forbidden_present) {
-      items.push_back("forbidden:" + trait.text());
-    }
     return reject(make_error(ErrorCode::CompatibilityUnsatisfied,
                              "replacement asset " + request.replacement_asset.text() +
                                  " is incompatible with profile " +
@@ -1137,7 +1242,7 @@ Result<MutationReceipt> RackRegistry::replace_member(const ReplaceMemberRequest&
                              ErrorDetail{.operation = "replace_member",
                                          .subject = rack_id_text(request.rack_id),
                                          .related = request.member_id.text(),
-                                         .items = items}));
+                                         .items = unmet_traits(report)}));
   }
 
   RackEntry& entry = found->second;
@@ -1323,7 +1428,10 @@ RackSnapshot RackRegistry::snapshot(const std::optional<SourceReference>& produc
     (void)rack_id;
     result.racks_.push_back(entry.record);
   }
-  result.produced_by_ = produced_by;
+  // An empty name is no producer: no state file may hold one.
+  if (produced_by.has_value() && !produced_by->empty()) {
+    result.produced_by_ = produced_by;
+  }
   return result;
 }
 
@@ -1341,6 +1449,10 @@ Status RackRegistry::restore(const RackSnapshot& snapshot) {
   for (const RackRecord& record : snapshot.racks()) {
     RackEntry entry;
     entry.record = record;
+    const auto current = impl_->racks.find(record.structure.id);
+    if (current != impl_->racks.end()) {
+      keep_earlier_generations(entry, current->second);
+    }
     replacement.emplace(record.structure.id, std::move(entry));
   }
   impl_->racks = std::move(replacement);

@@ -11,15 +11,10 @@
 // the library itself.
 
 #if defined(_WIN32) || defined(__CYGWIN__)
-#if defined(RACK_REGISTRY_SHARED)
-#if defined(RACK_REGISTRY_BUILDING)
-#define RACK_REGISTRY_API __declspec(dllexport)
-#else
-#define RACK_REGISTRY_API __declspec(dllimport)
-#endif
-#else
+// The shared library exports every symbol (WINDOWS_EXPORT_ALL_SYMBOLS). Marking
+// whole classes with dllexport would also claim to export their standard library
+// members.
 #define RACK_REGISTRY_API
-#endif
 #else
 #if defined(RACK_REGISTRY_SHARED) && defined(RACK_REGISTRY_BUILDING)
 #define RACK_REGISTRY_API __attribute__((visibility("default")))

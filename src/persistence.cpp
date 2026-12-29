@@ -7,14 +7,17 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <exception>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
+#include "internal.hpp"
 #include "rack_registry/limits.hpp"
 #include "rack_registry/text.hpp"
 #include "store_files.hpp"
@@ -26,7 +29,16 @@ constexpr std::string_view kLockFileHeader = "rackreg-lock 1";
 constexpr std::string_view kNone = "none";
 constexpr std::size_t kLockAcquireAttempts = 6;
 
-std::string path_text(const std::filesystem::path& path) { return path.string(); }
+using internal::path_text;
+
+std::filesystem::path rejected_path_for(const std::filesystem::path& path, std::size_t attempt) {
+  std::filesystem::path result = path;
+  result += ".rejected";
+  if (attempt > 0) {
+    result += "-" + std::to_string(attempt);
+  }
+  return result;
+}
 
 std::filesystem::path previous_path_for(const std::filesystem::path& path) {
   std::filesystem::path result = path;
@@ -40,12 +52,38 @@ std::filesystem::path lock_path_for(const std::filesystem::path& path) {
   return result;
 }
 
-std::string state_temp_prefix(const std::filesystem::path& path) {
-  return path.filename().string() + ".tmp-";
+std::filesystem::path state_temp_prefix(const std::filesystem::path& path) {
+  std::filesystem::path prefix = path.filename();
+  prefix += ".tmp-";
+  return prefix;
 }
 
-std::string lock_temp_prefix(const std::filesystem::path& path) {
-  return path.filename().string() + ".lock.tmp-";
+std::filesystem::path lock_temp_prefix(const std::filesystem::path& path) {
+  std::filesystem::path prefix = path.filename();
+  prefix += ".lock.tmp-";
+  return prefix;
+}
+
+// How often a file that is missing or refuses to be opened is looked at again,
+// 20 ms apart. While a file is replaced, Windows shows for an instant no file at
+// all, and another program may hold it for a moment.
+constexpr int kLookAgain = 100;
+constexpr int kShortLook = 5;
+
+void look_again_later() { std::this_thread::sleep_for(std::chrono::milliseconds(20)); }
+
+// Reads a file of the store. One that cannot be read at the moment has failed no
+// check, so it is tried again before it counts as unreadable.
+Result<std::vector<std::uint8_t>> read_store_file(const std::filesystem::path& path,
+                                                  std::uint64_t max_bytes) {
+  for (int attempt = 0;; ++attempt) {
+    auto bytes = internal::read_file(path, max_bytes);
+    if (bytes || bytes.error().code != ErrorCode::IoFailure || attempt >= kLookAgain ||
+        !internal::file_exists(path)) {
+      return bytes;
+    }
+    look_again_later();
+  }
 }
 
 std::filesystem::path directory_of(const std::filesystem::path& path) {
@@ -240,6 +278,9 @@ Result<WriterLockInfo> decode_lock_record(std::string_view text) {
 // Reads the writer lock. An unreadable or unverifiable record is reported as
 // Invalid rather than as an error: the caller decides what to do with it.
 Result<WriterLockInfo> read_lock_record(const std::filesystem::path& lock_path) {
+  for (int attempt = 0; !internal::file_exists(lock_path) && attempt < 3; ++attempt) {
+    look_again_later();
+  }
   if (!internal::file_exists(lock_path)) {
     WriterLockInfo info;
     info.state = WriterLockState::Unlocked;
@@ -252,7 +293,7 @@ Result<WriterLockInfo> read_lock_record(const std::filesystem::path& lock_path) 
     info.detail = "the writer lock file is larger than the accepted bound";
     return info;
   }
-  auto bytes = internal::read_file(lock_path, 4096);
+  auto bytes = read_store_file(lock_path, 4096);
   if (!bytes) {
     WriterLockInfo info;
     info.state = WriterLockState::Invalid;
@@ -351,6 +392,8 @@ std::string_view recovery_action_name(RecoveryAction action) noexcept {
       return "loaded_current";
     case RecoveryAction::LoadedPrevious:
       return "loaded_previous";
+    case RecoveryAction::NoStateAccepted:
+      return "no_state_accepted";
   }
   return "unknown";
 }
@@ -450,11 +493,17 @@ struct RackStore::Impl {
   // not yet published. Lock order is store mutex, then registry mutex; the
   // registry never calls into the store, so the order cannot invert.
   mutable std::shared_mutex mutex{};
+  // What a read-only store was opened with. It is handed out as it was published,
+  // with the producer that wrote it and not the one of this store.
+  std::optional<RackSnapshot> observed{};
   RackRegistry registry{};
   RecoveryReport recovery{};
   WriterLockInfo lock_info{};
   bool holds_lock = false;
   bool closed = false;
+  // The current state file failed verification. It is evidence for the operator
+  // and is moved aside, not overwritten, when the next generation is published.
+  bool current_rejected = false;
   StoreEpoch epoch{};
   StoreSequence sequence{};
   std::string incarnation{};
@@ -526,6 +575,47 @@ struct RackStore::Impl {
     return status;
   }
 
+  // Fails unless the lock record still names this writer. The guard is held, so
+  // the answer stays true for the step that follows.
+  Status check_authority() {
+    auto lock_now = read_lock_record(lock_path());
+    if (!lock_now) {
+      return lock_now.error();
+    }
+    const WriterLockInfo& held = lock_now.value();
+    if (held.state != WriterLockState::HeldByAnotherProcess || held.incarnation != incarnation ||
+        !(held.epoch == epoch)) {
+      holds_lock = false;
+      return make_error(ErrorCode::StaleWriterFenced,
+                        "this writer no longer holds epoch " + std::to_string(epoch.value()) +
+                            " for " + path_text(options.path) +
+                            ", so the new generation was not published",
+                        ErrorDetail{.operation = "publish",
+                                    .subject = path_text(options.path),
+                                    .expected = epoch.value(),
+                                    .actual = held.epoch.value()});
+    }
+    return Status{};
+  }
+
+  static Status guard_unavailable(const std::filesystem::path& path) {
+    return make_error(ErrorCode::IoFailure,
+                      "the writer lock of " + path_text(path) +
+                          " is being changed by another process that does not finish",
+                      ErrorDetail{.operation = "lock", .subject = path_text(path)});
+  }
+
+  // Moves a state file that failed verification to a name nothing else uses.
+  Status keep_rejected_current() {
+    for (std::size_t attempt = 0;; ++attempt) {
+      const std::filesystem::path aside = rejected_path_for(options.path, attempt);
+      if (internal::file_exists(aside)) {
+        continue;
+      }
+      return internal::replace_file_atomic(options.path, aside);
+    }
+  }
+
 // The publication sequence. Every step that can leave a partial artefact is
 // separated by a named crash point, so a test can interrupt the sequence at
 // exactly that boundary and prove that recovery stays conservative. `committed`
@@ -574,13 +664,19 @@ struct RackStore::Impl {
     }
 
     if (options.retain_previous && internal::file_exists(options.path)) {
-      auto current_bytes = internal::read_file(options.path, kMaxStateFileBytes);
+      auto current_bytes = read_store_file(options.path, kMaxStateFileBytes);
+      if (!current_bytes && current_bytes.error().code == ErrorCode::IoFailure) {
+        // Going on would lose the previous generation without a word.
+        return retire_and(temp, current_bytes.error());
+      }
+      current_rejected = !current_bytes;
       // The retained generation is only replaced by a current generation that
       // actually verifies. Overwriting a known-good fallback with a damaged
       // file would destroy the last line of defence exactly when it is needed.
       if (current_bytes) {
         const auto verified = RackSnapshot::from_bytes(current_bytes.value().data(),
                                                        current_bytes.value().size());
+        current_rejected = !verified;
         if (verified) {
           const std::filesystem::path previous_temp = previous_temp_path();
           owned_temp_files.push_back(previous_temp);
@@ -593,7 +689,15 @@ struct RackStore::Impl {
             retire_temp(previous_temp);
             return retire_and(temp, previous_status);
           }
-          previous_status = internal::replace_file_atomic(previous_temp, previous_path());
+          {
+            // A fenced writer must not touch the retained generation of its
+            // successor either.
+            const internal::LockGuard guard(options.path);
+            previous_status = guard.held() ? check_authority() : guard_unavailable(options.path);
+            if (previous_status) {
+              previous_status = internal::replace_file_atomic(previous_temp, previous_path());
+            }
+          }
           retire_temp(previous_temp);
           if (!previous_status) {
             return retire_and(temp, previous_status);
@@ -606,31 +710,23 @@ struct RackStore::Impl {
 
     fire(WriteStage::BeforePublishRename);
 
-    // Writer authority is re-checked immediately before the atomic replace, so
-    // a writer that lost its epoch while it was planning cannot publish.
-    auto lock_now = read_lock_record(lock_path());
-    if (!lock_now) {
-      return retire_and(temp, lock_now.error());
+    {
+      // Writer authority is re-checked immediately before the atomic replace, so
+      // a writer that lost its epoch while it was planning cannot publish. The
+      // guard keeps a takeover from slipping in between the two.
+      const internal::LockGuard guard(options.path);
+      status = guard.held() ? check_authority() : guard_unavailable(options.path);
+      if (status && current_rejected && internal::file_exists(options.path)) {
+        status = keep_rejected_current();
+      }
+      if (status) {
+        status = internal::replace_file_atomic(temp, options.path);
+      }
     }
-    const WriterLockInfo& held = lock_now.value();
-    if (held.state != WriterLockState::HeldByAnotherProcess ||
-        held.incarnation != incarnation || !(held.epoch == epoch)) {
-      return retire_and(
-          temp,
-          make_error(ErrorCode::StaleWriterFenced,
-                     "this writer no longer holds epoch " + std::to_string(epoch.value()) +
-                         " for " + path_text(options.path) +
-                         ", so the new generation was not published",
-                     ErrorDetail{.operation = "publish",
-                                 .subject = path_text(options.path),
-                                 .expected = epoch.value(),
-                                 .actual = held.epoch.value()}));
-    }
-
-    status = internal::replace_file_atomic(temp, options.path);
     if (!status) {
       return retire_and(temp, status);
     }
+    current_rejected = false;
     // The authoritative completion boundary. Once the atomic replace has
     // succeeded the new generation is durable, so nothing after this point may
     // be reported as a reason to roll the in-memory image back.
@@ -667,7 +763,8 @@ struct RackStore::Impl {
 
     const RackSnapshot before = registry.snapshot(options.producer);
     auto result = (registry.*operation)(request);
-    if (!result) {
+    if (!result || result.value().replayed) {
+      // A recognised retry changed nothing, so there is nothing to publish.
       return result;
     }
 
@@ -713,6 +810,15 @@ struct RackStore::Impl {
   // Acquires writer authority. Returns the lock this process owns.
   Result<WriterLockInfo> acquire_lock() {
     const std::filesystem::path lock_file = lock_path();
+    // Reading the record, judging its holder and replacing it is one step: two
+    // contenders for an abandoned lock would otherwise both see themselves in it.
+    const internal::LockGuard guard(options.path);
+    if (!guard.held()) {
+      return make_error(ErrorCode::WriterLockHeld,
+                        "the writer lock for " + path_text(options.path) +
+                            " is being changed by another process",
+                        ErrorDetail{.operation = "open", .subject = path_text(options.path)});
+    }
     for (std::size_t attempt = 0; attempt < kLockAcquireAttempts; ++attempt) {
       auto existing = read_lock_record(lock_file);
       if (!existing) {
@@ -827,38 +933,78 @@ struct LoadedState {
   std::optional<RackSnapshot> snapshot{};
   // True when at least one state file was present, whether or not it verified.
   bool state_files_present = false;
+  // Set when the state cannot be judged now. No other generation may stand in
+  // for it then.
+  std::optional<RackError> failure{};
 };
 
-Result<std::optional<RackSnapshot>> load_state_file(const std::filesystem::path& path) {
+// True for an image that a newer build wrote. A damaged version field looks the
+// same, but there everything else verifies under this version.
+bool is_newer_image(std::vector<std::uint8_t> bytes, const RackError& rejection) {
+  constexpr std::size_t kVersionOffset = internal::kFileMagic.size();
+  if (rejection.code != ErrorCode::UnsupportedFormatVersion ||
+      bytes.size() < kVersionOffset + 4) {
+    return false;
+  }
+  internal::ByteWriter version;
+  version.u32(kStateFormatVersion);
+  std::copy(version.buffer().begin(), version.buffer().end(),
+            bytes.begin() + static_cast<std::ptrdiff_t>(kVersionOffset));
+  return !RackSnapshot::from_bytes(bytes.data(), bytes.size()).has_value();
+}
+
+// Nothing for a missing file. `undecided` is set with an error that says nothing
+// about the file itself: it cannot be read now, or only a newer build can read it.
+Result<std::optional<RackSnapshot>> load_state_file(const std::filesystem::path& path,
+                                                    bool& undecided) {
+  undecided = false;
   if (!internal::file_exists(path)) {
     return std::optional<RackSnapshot>{};
   }
-  auto bytes = internal::read_file(path, kMaxStateFileBytes);
+  auto bytes = read_store_file(path, kMaxStateFileBytes);
   if (!bytes) {
+    if (bytes.error().code == ErrorCode::IoFailure && !internal::file_exists(path)) {
+      return std::optional<RackSnapshot>{};
+    }
+    undecided = bytes.error().code == ErrorCode::IoFailure;
     return bytes.error();
   }
   auto snapshot = RackSnapshot::from_bytes(bytes.value().data(), bytes.value().size());
   if (!snapshot) {
+    undecided = is_newer_image(std::move(bytes).value(), snapshot.error());
     return snapshot.error();
   }
   return std::optional<RackSnapshot>{std::move(snapshot).value()};
 }
 
-LoadedState recover_state(const std::filesystem::path& path) {
+// A missing current file is looked for `patience` times when there are signs of a
+// writer, who may just be replacing it. The holder of the writer lock has none.
+LoadedState recover_state(const std::filesystem::path& path, int patience) {
   LoadedState loaded;
   const std::filesystem::path previous = previous_path_for(path);
+  // Once a second generation was published a retained one exists, so a missing
+  // current file beside it is most likely one that is being replaced.
+  if (!internal::file_exists(previous)) {
+    patience = internal::file_exists(lock_path_for(path)) ? std::min(patience, kShortLook) : 0;
+  }
+  for (int attempt = 0; attempt < patience && !internal::file_exists(path); ++attempt) {
+    look_again_later();
+  }
   const bool current_exists = internal::file_exists(path);
   const bool previous_exists = internal::file_exists(previous);
   loaded.state_files_present = current_exists || previous_exists;
-
   if (!current_exists && !previous_exists) {
     loaded.report.action = RecoveryAction::FreshStore;
     loaded.report.notes.emplace_back("no state file exists, so an empty store was created");
     return loaded;
   }
-
+  bool undecided = false;
   if (current_exists) {
-    auto current = load_state_file(path);
+    auto current = load_state_file(path, undecided);
+    if (undecided) {
+      loaded.failure = current.error();
+      return loaded;
+    }
     if (current) {
       if (current.value().has_value()) {
         loaded.snapshot = std::move(current.value());
@@ -874,9 +1020,12 @@ LoadedState recover_state(const std::filesystem::path& path) {
                                        current.error().message);
     }
   }
-
   if (previous_exists) {
-    auto fallback = load_state_file(previous);
+    auto fallback = load_state_file(previous, undecided);
+    if (undecided) {
+      loaded.failure = fallback.error();
+      return loaded;
+    }
     if (fallback && fallback.value().has_value()) {
       loaded.snapshot = std::move(fallback.value());
       loaded.report.action = RecoveryAction::LoadedPrevious;
@@ -890,6 +1039,35 @@ LoadedState recover_state(const std::filesystem::path& path) {
     }
   }
   return loaded;
+}
+
+// Why nothing that was loaded may become authoritative, if there is a reason.
+Status judge_loaded(const LoadedState& loaded, const StoreOptions& options) {
+  if (loaded.failure.has_value()) {
+    return *loaded.failure;
+  }
+  if (loaded.snapshot.has_value()) {
+    return Status{};
+  }
+  if (loaded.state_files_present) {
+    if (loaded.report.current_rejection.has_value()) {
+      return make_error(loaded.report.current_rejection->code,
+                        "no authoritative generation could be established: " +
+                            loaded.report.current_rejection->message,
+                        loaded.report.current_rejection->detail);
+    }
+    return make_error(ErrorCode::NoAuthoritativeState,
+                      "no authoritative generation could be established for " +
+                          path_text(options.path),
+                      ErrorDetail{.operation = "open", .subject = path_text(options.path)});
+  }
+  if (!options.create_if_missing) {
+    return make_error(ErrorCode::NoAuthoritativeState,
+                      "no state file exists at " + path_text(options.path) +
+                          " and creating one was not permitted",
+                      ErrorDetail{.operation = "open", .subject = path_text(options.path)});
+  }
+  return Status{};
 }
 
 std::vector<std::filesystem::path> list_stale_temps(const std::filesystem::path& path) {
@@ -912,7 +1090,12 @@ RackStore::~RackStore() {
 }
 
 Result<StateFileInfo> RackStore::inspect(const std::filesystem::path& path) {
-  auto bytes = internal::read_file(path, kMaxStateFileBytes);
+  for (int attempt = 0; attempt < kLookAgain && !internal::file_exists(path) &&
+                        internal::file_exists(previous_path_for(path));
+       ++attempt) {
+    look_again_later();
+  }
+  auto bytes = read_store_file(path, kMaxStateFileBytes);
   if (!bytes) {
     return bytes.error();
   }
@@ -970,11 +1153,19 @@ Result<WriterLockInfo> RackStore::force_takeover(const std::filesystem::path& pa
                                   .subject = path_text(path)});
   }
 
+  const internal::LockGuard guard(path);
+  if (!guard.held()) {
+    return Impl::guard_unavailable(path).error();
+  }
   StoreEpoch base{};
-  if (internal::file_exists(path)) {
-    auto current = load_state_file(path);
-    if (current && current.value().has_value()) {
-      base = current.value()->store_epoch();
+  for (const std::filesystem::path& file : {path, previous_path_for(path)}) {
+    bool undecided = false;
+    const auto state = load_state_file(file, undecided);
+    if (undecided) {
+      return state.error();
+    }
+    if (state && state.value().has_value() && base < state.value()->store_epoch()) {
+      base = state.value()->store_epoch();
     }
   }
 
@@ -1042,89 +1233,88 @@ Result<std::unique_ptr<RackStore>> RackStore::open(const StoreOptions& options) 
     return options_status.error();
   }
 
-  auto impl = std::make_unique<Impl>();
-  impl->options = options;
-  impl->incarnation = internal::random_hex(16);
+  // Owned by the store from here on, so every way out releases what was taken.
+  auto store = std::unique_ptr<RackStore>(new RackStore(std::make_unique<Impl>()));
+  Impl& impl = *store->impl_;
+  impl.options = options;
+  impl.incarnation = internal::random_hex(16);
 
-  LoadedState loaded = recover_state(options.path);
-  if (!loaded.snapshot.has_value()) {
-    if (loaded.state_files_present) {
-      if (loaded.report.current_rejection.has_value()) {
-        return make_error(loaded.report.current_rejection->code,
-                          "no authoritative generation could be established: " +
-                              loaded.report.current_rejection->message,
-                          loaded.report.current_rejection->detail);
-      }
-      return make_error(ErrorCode::NoAuthoritativeState,
-                        "no authoritative generation could be established for " +
-                            path_text(options.path),
-                        ErrorDetail{.operation = "open", .subject = path_text(options.path)});
-    }
-    if (!options.create_if_missing) {
-      return make_error(ErrorCode::NoAuthoritativeState,
-                        "no state file exists at " + path_text(options.path) +
-                            " and creating one was not permitted",
-                        ErrorDetail{.operation = "open", .subject = path_text(options.path)});
-    }
+  LoadedState loaded = recover_state(options.path, options.read_only ? kLookAgain : kShortLook);
+  Status usable = judge_loaded(loaded, options);
+  if (!usable) {
+    return usable.error();
   }
-
-  impl->epoch = loaded.snapshot.has_value() ? loaded.snapshot->store_epoch() : StoreEpoch{};
-  impl->sequence = loaded.snapshot.has_value() ? loaded.snapshot->store_sequence()
-                                               : StoreSequence::initial();
-
+  impl.epoch = loaded.snapshot.has_value() ? loaded.snapshot->store_epoch() : StoreEpoch{};
+  std::vector<std::string> retired;
   if (options.read_only) {
     auto lock_info = query_writer_lock(options.path);
     if (!lock_info) {
       return lock_info.error();
     }
-    impl->lock_info = lock_info.value();
+    impl.lock_info = lock_info.value();
   } else {
-    auto lock_info = impl->acquire_lock();
+    auto lock_info = impl.acquire_lock();
     if (!lock_info) {
       return lock_info.error();
     }
-    impl->lock_info = lock_info.value();
-    impl->holds_lock = true;
-    impl->epoch = lock_info.value().epoch;
-
-    // Temporary files left by an interrupted publication are retired now that
-    // no other writer can be running. They were never authoritative.
-    for (const std::filesystem::path& temp : list_stale_temps(options.path)) {
-      const Status removed = internal::remove_file(temp);
-      if (removed) {
-        impl->recovery.retired_temp_files.push_back(temp.filename().string());
+    impl.lock_info = lock_info.value();
+    impl.holds_lock = true;
+    impl.epoch = lock_info.value().epoch;
+    // Until now another writer may have published. What this store builds on is
+    // what the files hold once nobody else may write them.
+    loaded = recover_state(options.path, 0);
+    usable = judge_loaded(loaded, options);
+    if (!usable) {
+      return usable.error();
+    }
+    {
+      // Temporary files left by an interrupted publication are retired now that
+      // no other writer can be running. They were never authoritative. The guard
+      // keeps the lock files of contenders out of it.
+      const internal::LockGuard guard(options.path);
+      if (guard.held()) {
+        for (const std::filesystem::path& temp : list_stale_temps(options.path)) {
+          const Status removed = internal::remove_file(temp);
+          if (removed) {
+            retired.push_back(path_text(temp.filename()));
+          }
+        }
       }
     }
     internal::sync_directory(options.path);
-    impl->fire(WriteStage::AfterLockAcquired);
-  }
-
-  const Status applied = impl->registry.restore(loaded.snapshot.value_or(RackSnapshot{}));
-  if (!applied) {
-    if (impl->holds_lock) {
-      (void)internal::remove_file(impl->lock_path());
+    try {
+      impl.fire(WriteStage::AfterLockAcquired);
+    } catch (const RackError& error) {
+      return error;
     }
+  }
+  impl.sequence = loaded.snapshot.has_value() ? loaded.snapshot->store_sequence()
+                                              : StoreSequence::initial();
+  impl.current_rejected = loaded.report.current_rejection.has_value();
+  if (impl.options.read_only) {
+    impl.observed = loaded.snapshot;
+  }
+  const Status applied = impl.registry.restore(loaded.snapshot.value_or(RackSnapshot{}));
+  if (!applied) {
     return make_error(applied.error().code,
                       "the recovered generation is not usable: " + applied.error().message,
                       applied.error().detail);
   }
-
-  const std::vector<std::string> retired = impl->recovery.retired_temp_files;
-  impl->recovery = loaded.report;
-  impl->recovery.retired_temp_files = retired;
-  impl->recovery.epoch = impl->epoch;
-  impl->recovery.sequence = impl->sequence;
-  impl->recovery.rack_count = impl->registry.rack_count();
-  impl->recovery.member_count = impl->registry.stats().member_count;
-
+  impl.recovery = loaded.report;
+  impl.recovery.retired_temp_files = retired;
+  impl.recovery.epoch = impl.epoch;
+  impl.recovery.sequence = impl.sequence;
+  impl.recovery.rack_count = impl.registry.rack_count();
+  impl.recovery.member_count = impl.registry.stats().member_count;
   if (options.retain_previous && internal::file_exists(previous_path_for(options.path))) {
-    auto retained = load_state_file(previous_path_for(options.path));
+    bool undecided = false;
+    auto retained = load_state_file(previous_path_for(options.path), undecided);
     if (retained && retained.value().has_value()) {
-      impl->recovery.notes.emplace_back("the retained previous generation is available for diffing");
+      impl.recovery.notes.emplace_back(
+          "the retained previous generation is available for diffing");
     }
   }
-
-  return std::unique_ptr<RackStore>(new RackStore(std::move(impl)));
+  return store;
 }
 
 // ---------------------------------------------------------------------------
@@ -1240,6 +1430,9 @@ RegistryStats RackStore::stats() const {
 
 RackSnapshot RackStore::snapshot() const {
   std::shared_lock lock(impl_->mutex);
+  if (impl_->observed.has_value()) {
+    return *impl_->observed;
+  }
   return impl_->registry.snapshot(impl_->options.producer)
       .with_store_position(impl_->epoch, impl_->sequence);
 }
@@ -1259,7 +1452,8 @@ Result<SnapshotDiff> RackStore::diff_with_previous() const {
                       ErrorDetail{.operation = "diff_with_previous",
                                   .subject = path_text(impl_->options.path)});
   }
-  auto retained = load_state_file(previous);
+  bool undecided = false;
+  auto retained = load_state_file(previous, undecided);
   if (!retained) {
     return retained.error();
   }
@@ -1268,6 +1462,18 @@ Result<SnapshotDiff> RackStore::diff_with_previous() const {
                       "the retained previous generation is no longer present",
                       ErrorDetail{.operation = "diff_with_previous",
                                   .subject = path_text(impl_->options.path)});
+  }
+  if (impl_->sequence < retained.value()->store_sequence()) {
+    // Only a read-only store gets here: a writer published since it was opened.
+    return make_error(ErrorCode::NoAuthoritativeState,
+                      "the retained generation is newer than the one this store was opened with",
+                      ErrorDetail{.operation = "diff_with_previous",
+                                  .subject = path_text(impl_->options.path),
+                                  .expected = impl_->sequence.value(),
+                                  .actual = retained.value()->store_sequence().value()});
+  }
+  if (impl_->observed.has_value()) {
+    return diff_snapshots(retained.value().value(), *impl_->observed);
   }
   return diff_snapshots(retained.value().value(), impl_->registry.snapshot(
                                                       impl_->options.producer)
@@ -1321,6 +1527,7 @@ Status RackStore::close() {
   impl_->owned_temp_files.clear();
 
   if (impl_->holds_lock) {
+    const internal::LockGuard guard(impl_->options.path);
     auto current = read_lock_record(impl_->lock_path());
     if (current && current.value().state == WriterLockState::HeldByAnotherProcess &&
         current.value().incarnation == impl_->incarnation) {
@@ -1346,6 +1553,7 @@ Status RackStore::close() {
       internal::sync_directory(impl_->options.path);
     }
     impl_->holds_lock = false;
+    impl_->lock_info.state = WriterLockState::Unlocked;
   }
   return Status{};
 }

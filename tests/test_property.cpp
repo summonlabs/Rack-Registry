@@ -130,22 +130,6 @@ struct Model {
   [[nodiscard]] std::size_t size() const noexcept { return placements.size(); }
 };
 
-Model::Placement to_placement(const MountSpan& span) {
-  Model::Placement placement;
-  placement.kind = span.kind();
-  placement.begin = span.span().begin();
-  placement.end = span.span().end();
-  if (span.is_shared()) {
-    placement.shared_class = span.shared_class().text();
-    placement.capacity = span.share_capacity();
-  }
-  return placement;
-}
-
-std::string hex_span(std::uint32_t begin, std::uint32_t end) {
-  return "[" + std::to_string(begin) + "," + std::to_string(end) + ")";
-}
-
 // Builds a mount span from a model placement.
 MountSpan span_from(const Model::Placement& placement) {
   if (placement.kind == MountKind::ZeroU) {

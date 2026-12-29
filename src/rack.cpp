@@ -34,6 +34,195 @@ bool mount_order_less(const MemberRecord& left, const MemberRecord& right) {
   return left.member_id < right.member_id;
 }
 
+// Whether `transitions` steps of the transition table can lead from Defined to
+// `state`.
+bool lifecycle_reachable(LifecycleState state, std::uint64_t transitions) noexcept {
+  switch (state) {
+    case LifecycleState::Defined:
+      return transitions == 0;
+    case LifecycleState::Commissioned:
+      return transitions == 1;
+    case LifecycleState::Active:
+      return transitions >= 2 && transitions % 2 == 0;
+    case LifecycleState::Maintenance:
+      return transitions >= 3 && transitions % 2 == 1;
+    case LifecycleState::Retired:
+      return transitions >= 1;
+    case LifecycleState::Removed:
+      return transitions >= 2;
+  }
+  return false;
+}
+
+// Every accepted mutation advances the generation by one and is structural, a
+// membership mutation or a lifecycle transition. The first generation has
+// revision 1 and membership generation 0.
+bool counters_possible(const GenerationEvidence& evidence) noexcept {
+  const std::uint64_t generation = evidence.generation.value();
+  const std::uint64_t revision = evidence.revision.value();
+  const std::uint64_t membership = evidence.membership_generation.value();
+  if (revision == 0 || revision > generation || membership > generation - revision) {
+    return false;
+  }
+  return evidence.member_count <= membership &&
+         lifecycle_reachable(evidence.lifecycle, generation - revision - membership);
+}
+
+// Whether one accepted mutation leads from `before` to `after`.
+bool follows(const GenerationEvidence& before, const GenerationEvidence& after) noexcept {
+  if (before.generation.is_max() || !(after.generation == before.generation.next())) {
+    return false;
+  }
+  const bool same_revision = after.revision == before.revision;
+  const bool same_membership = after.membership_generation == before.membership_generation;
+  if (same_revision && same_membership) {
+    return after.member_count == before.member_count &&
+           transition_allowed(before.lifecycle, after.lifecycle);
+  }
+  if (after.lifecycle != before.lifecycle) {
+    return false;
+  }
+  if (same_membership) {
+    return after.revision == before.revision.next() && after.member_count == before.member_count &&
+           (permits_structural_mutation(before.lifecycle) ||
+            permits_domain_mutation(before.lifecycle));
+  }
+  const std::uint32_t fewer = std::min(before.member_count, after.member_count);
+  const std::uint32_t more = std::max(before.member_count, after.member_count);
+  return same_revision && after.membership_generation == before.membership_generation.next() &&
+         more - fewer <= 1 && permits_membership_mutation(before.lifecycle);
+}
+
+// Whether a bounded trail that keeps its newest entries can hold `kept` entries
+// after `dropped` were evicted.
+bool trail_possible(std::size_t kept, std::uint64_t dropped, std::size_t bound) noexcept {
+  return dropped == 0 || kept == bound;
+}
+
+// Validates what the counters, the evidence ring, the trails and the receipts
+// of one record say about each other. The registry appends one provenance
+// record and one evidence entry per accepted mutation and counts what it
+// evicts, so a history that does not add up was not written by it.
+Status validate_history(const RackRecord& record) {
+  const auto broken = [&record](ErrorCode code, std::string message, std::string related,
+                                std::uint64_t expected, std::uint64_t actual) -> Status {
+    return make_error(code, std::move(message),
+                      ErrorDetail{.operation = "RackSnapshot::validate",
+                                  .subject = record.structure.id.text(),
+                                  .related = std::move(related),
+                                  .expected = expected,
+                                  .actual = actual});
+  };
+  const std::uint64_t generation = record.generation.value();
+  const std::uint64_t membership = record.membership_generation.value();
+
+  const std::vector<GenerationEvidence>& ring = record.generation_evidence;
+  const std::uint64_t retained =
+      std::min<std::uint64_t>(generation, kMaxRetainedGenerationsPerRack);
+  if (ring.size() != retained) {
+    return broken(ErrorCode::SnapshotIdentityMismatch,
+                  "the generation evidence ring does not hold every generation it retains", "",
+                  retained, ring.size());
+  }
+  for (std::size_t i = 0; i < ring.size(); ++i) {
+    if (!counters_possible(ring[i])) {
+      return broken(ErrorCode::SnapshotIdentityMismatch,
+                    "generation evidence carries counters no sequence of mutations leads to", "",
+                    generation, ring[i].generation.value());
+    }
+    if (i > 0 && !follows(ring[i - 1], ring[i])) {
+      return broken(ErrorCode::SequenceRegression,
+                    "one mutation does not lead from one retained generation to the next", "",
+                    ring[i - 1].generation.value(), ring[i].generation.value());
+    }
+  }
+  const GenerationEvidence& newest = ring.back();
+  if (!(newest.revision == record.revision) ||
+      !(newest.membership_generation == record.membership_generation) ||
+      newest.lifecycle != record.lifecycle || newest.member_count != record.members.size()) {
+    return broken(ErrorCode::SnapshotIdentityMismatch,
+                  "the newest generation evidence does not describe the current generation", "",
+                  generation, newest.generation.value());
+  }
+
+  if (record.provenance.size() > generation ||
+      record.provenance_dropped != generation - record.provenance.size() ||
+      !trail_possible(record.provenance.size(), record.provenance_dropped,
+                      kMaxProvenanceRecordsPerRack)) {
+    return broken(ErrorCode::SnapshotIdentityMismatch,
+                  "rack provenance and its eviction count do not account for every generation", "",
+                  generation, record.provenance.size());
+  }
+
+  std::vector<std::uint64_t> created;
+  created.reserve(record.members.size());
+  for (const auto& [member_id, member] : record.members) {
+    const std::uint64_t created_at = member.created_at_membership_generation.value();
+    if (created_at == 0 || member.mount_generation.value() <= created_at ||
+        member.asset_generation.value() <= created_at) {
+      return broken(ErrorCode::SnapshotIdentityMismatch,
+                    "member " + member_id.text() + " was placed before it was created",
+                    member_id.text(), created_at, member.mount_generation.value());
+    }
+    // One record for the insertion, one for each later move or replacement.
+    const std::uint64_t later = membership - created_at;
+    if (member.provenance.empty() || member.provenance.size() - 1 > later ||
+        member.provenance_dropped > later - (member.provenance.size() - 1) ||
+        !trail_possible(member.provenance.size(), member.provenance_dropped,
+                        kMaxProvenanceRecordsPerMember)) {
+      return broken(ErrorCode::SnapshotIdentityMismatch,
+                    "provenance of member " + member_id.text() +
+                        " and its eviction count do not match the mutations it can have seen",
+                    member_id.text(), later + 1, member.provenance.size());
+    }
+    created.push_back(created_at);
+  }
+  std::sort(created.begin(), created.end());
+  const auto twice = std::adjacent_find(created.begin(), created.end());
+  if (twice != created.end()) {
+    return broken(ErrorCode::SnapshotIdentityMismatch,
+                  "two members were created by one membership mutation", "", 1, *twice);
+  }
+
+  const std::vector<IdempotencyRecord>& receipts = record.idempotency;
+  if (receipts.size() > generation ||
+      record.idempotency_dropped > generation - receipts.size() ||
+      !trail_possible(receipts.size(), record.idempotency_dropped, kMaxIdempotencyRecordsPerRack)) {
+    return broken(ErrorCode::SnapshotIdentityMismatch,
+                  "idempotency receipts and their eviction count exceed the generations", "",
+                  generation, receipts.size());
+  }
+  std::vector<std::string> identities;
+  identities.reserve(receipts.size());
+  for (std::size_t i = 0; i < receipts.size(); ++i) {
+    const IdempotencyRecord& receipt = receipts[i];
+    if (receipt.generation > record.generation || receipt.revision > record.revision ||
+        receipt.membership_generation > record.membership_generation ||
+        receipt.revision.value() == 0 || receipt.revision.value() > receipt.generation.value() ||
+        receipt.membership_generation.value() >
+            receipt.generation.value() - receipt.revision.value()) {
+      return broken(ErrorCode::SnapshotIdentityMismatch,
+                    "receipt of request " + receipt.request_id.text() +
+                        " records a generation the rack has not reached",
+                    receipt.request_id.text(), generation, receipt.generation.value());
+    }
+    if (i > 0 && !(receipts[i - 1].generation < receipt.generation)) {
+      return broken(ErrorCode::SequenceRegression,
+                    "idempotency receipts are not in ascending generation order",
+                    receipt.request_id.text(), receipts[i - 1].generation.value(),
+                    receipt.generation.value());
+    }
+    identities.push_back(receipt.request_id.text());
+  }
+  std::sort(identities.begin(), identities.end());
+  const auto repeated = std::adjacent_find(identities.begin(), identities.end());
+  if (repeated != identities.end()) {
+    return broken(ErrorCode::RequestIdConflict,
+                  "request identity " + *repeated + " has more than one receipt", *repeated, 0, 0);
+  }
+  return Status{};
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -415,6 +604,10 @@ Status RackSnapshot::validate() const {
                                                      .state_digest.to_hex(),
                                       .items = {current.to_hex()}});
       }
+    }
+    const Status history = validate_history(record);
+    if (!history) {
+      return history;
     }
   }
   return Status{};

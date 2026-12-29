@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <map>
 #include <optional>
@@ -245,6 +246,9 @@ class RackSnapshot {
   StoreEpoch store_epoch_ = StoreEpoch::initial();
   StoreSequence store_sequence_ = StoreSequence::initial();
   std::optional<SourceReference> produced_by_{};
+  // Library version that produced the image: this build, or the one recorded in
+  // the bytes a snapshot was read from, so that re-encoding reproduces them.
+  std::array<std::uint32_t, 3> producer_version_{kVersionMajor, kVersionMinor, kVersionPatch};
 };
 
 // Ordering and equality for checks and tests. Rack equality is structural over

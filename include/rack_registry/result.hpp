@@ -57,7 +57,11 @@ class [[nodiscard]] Result<void> {
 
   [[nodiscard]] bool has_value() const noexcept { return ok_; }
   explicit operator bool() const noexcept { return ok_; }
-  void value() const noexcept {}
+  void value() const {
+    if (!ok_) {
+      throw std::bad_variant_access();
+    }
+  }
   [[nodiscard]] const RackError& error() const noexcept { return error_; }
 
  private:
